@@ -1,0 +1,25 @@
+name: test
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  engine:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      # The engine core is OS-free and fully unit-tested; it must stay green on every push.
+      - run: cargo fmt --check
+      - run: cargo clippy -p linefacet-engine -- -D warnings
+      - run: cargo test -p linefacet-engine
+      - run: cargo build -p linefacet-desktop   # headless app (no GUI/media system libs needed)

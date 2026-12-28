@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=LineFacet
+Name[zh_CN]=LineFacet 软电话
+Comment=SIP softphone with voice, H.264 video, SMS and recording
+Comment[zh_CN]=SIP 软电话：语音、H.264 视频、短信、录音
+Exec=linefacet
+Icon=linefacet
+Terminal=false
+Categories=Network;Telephony;AudioVideo;
+Keywords=SIP;VoIP;phone;video;call;
+StartupWMClass=linefacet

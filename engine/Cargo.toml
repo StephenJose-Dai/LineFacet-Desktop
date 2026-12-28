@@ -1,0 +1,23 @@
+[package]
+name = "linefacet-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "LineFacet desktop softphone core: SIP, SDP, RTP, RFC 6184 H.264 and SRTP — no GUI, audio or OS deps."
+
+# The core stays dependency-light and OS-free so it builds on every target and is fully unit-testable.
+# Heavier pieces (audio via cpal, camera via nokhwa, H.264 codec via openh264, SRTP via a vetted crate)
+# live behind the `app` crate; the engine only defines the wire formats and state machines.
+[dependencies]
+# Pure-Rust crypto so the engine still builds and unit-tests on any target with no system libraries.
+md-5 = "0.10"
+sha1 = "0.10"
+hmac = "0.12"
+aes = "0.8"
+ctr = "0.9"
+getrandom = "0.2"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

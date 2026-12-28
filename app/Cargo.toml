@@ -1,0 +1,55 @@
+[package]
+name = "linefacet-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "LineFacet desktop softphone (Windows/Linux): registers a SIP extension, makes PCMA/PCMU calls and H.264 video calls, sends SMS and records."
+
+[[bin]]
+name = "linefacet"
+path = "src/main.rs"
+
+# Default build is headless (std only) so it compiles and runs without GUI/media system libraries.
+# The `gui` feature pulls the window and media stack; the release is built with `--features gui`.
+[features]
+default = []
+gui = ["dep:eframe", "dep:egui", "dep:cpal", "dep:nokhwa", "dep:openh264", "dep:hound", "dep:ureq", "dep:rfd", "dep:serde_json", "dep:image"]
+
+[dependencies]
+linefacet-engine = { path = "../engine" }
+eframe = { version = "0.29", optional = true }
+egui = { version = "0.29", optional = true }
+cpal = { version = "0.15", optional = true }
+nokhwa = { version = "0.10", optional = true, features = ["input-native"] }
+image = { version = "0.25", optional = true, default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp"] }
+openh264 = { version = "0.6", optional = true }
+hound = { version = "3.5", optional = true }
+ureq = { version = "2", optional = true }
+rfd = { version = "0.14", optional = true }
+serde_json = { version = "1", optional = true }
+
+# --- Debian/Ubuntu/Deepin/UOS/Kylin (.deb) ---
+[package.metadata.deb]
+maintainer = "戴戴的Linux (StephenJose-Dai)"
+copyright = "2026, 戴戴的Linux"
+license-file = ["../LICENSE", "0"]
+extended-description = "LineFacet 桌面软电话：注册 SIP 分机，支持 PCMA/PCMU 语音与 H.264 视频通话、短信、录音。兼容主流 Linux 及银河麒麟、统信 UOS、Deepin。"
+section = "comm"
+priority = "optional"
+assets = [
+    ["target/release/linefacet", "usr/bin/", "755"],
+    ["../packaging/linefacet.desktop", "usr/share/applications/", "644"],
+    ["../packaging/linefacet.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+]
+
+# --- RHEL/openEuler/Kylin (.rpm) ---
+[package.metadata.generate-rpm]
+summary = "LineFacet desktop softphone"
+license = "GPL-3.0-only"
+assets = [
+    { source = "target/release/linefacet", dest = "/usr/bin/linefacet", mode = "755" },
+    { source = "packaging/linefacet.desktop", dest = "/usr/share/applications/linefacet.desktop", mode = "644" },
+    { source = "packaging/linefacet.png", dest = "/usr/share/icons/hicolor/256x256/apps/linefacet.png", mode = "644" },
+]

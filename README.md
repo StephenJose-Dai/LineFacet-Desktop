@@ -1,0 +1,72 @@
+# LineFacet Desktop
+
+LineFacet 的桌面软电话（Windows / Linux），用 **Rust** 从零编写，注册 SIP 分机后进行 PCMA/PCMU 语音通话、
+**H.264 视频通话**、收发短信和录音，和安卓版、Linefacet 电脑版互通。对接 Linefacet 服务端 **V26.12.272900+**。
+
+> 配套的安卓客户端见 LineFacet-Android。本仓库是独立的桌面端实现。
+
+## 状态
+
+从零构建中，分层推进，保证每一层可验证、不留内存/CPU 隐患：
+
+- ✅ **引擎核心（`engine/`，纯 Rust、无系统依赖、23 项单元测试）**
+  - `h264`：H.264 over RTP（RFC 6184）——单 NAL / FU-A 分片（包 ≤1300）/ SPS·PPS 用 STAP-A，去包重组成 Annex B，丢包丢残片。
+  - `sdp`：H.264 的 SDP 协商——`m=video … 96`、`b=AS:1500`、`42e01f;packetization-mode=1`、`rtcp-fb nack pli / ccm fir`、独立 RTCP 端口、SDES 加密、`m=video 0` 降级；不限局域网（服务端中继）。
+  - `sip`：SIP 消息编解码 + **HTTP-Digest 认证**（MD5，用 RFC 2617 向量验证）、随机 branch/tag 生成。
+  - `rtp`：RTP 包编解码（跳过 CSRC/扩展）+ **有界抖动缓冲**（重排、丢旧包、满了跳头，长通话不涨内存）。
+  - `srtp`：**SRTP/SRTCP，AES_CM_128_HMAC_SHA1_80**（RFC 3711）——密钥派生用 RFC 3711 B.3 向量验证，protect/unprotect 往返通过，鉴权失败即丢弃。
+  - `call`：注册/呼叫状态机——REGISTER+Digest、INVITE/200/ACK、401/407 自动重试、BYE、MESSAGE(短信)、来电/挂断，事件→动作可单测。
+  - `transport`：驱动器——把引擎输出路由到 UDP、向上抛呼叫事件、按时重注册（抽象 sink + 注入时间，可单测）。
+- ✅ **无头客户端（`app`，默认构建，纯 std，可在本机编译运行）**：真实 UDP 传输 + 命令行,能对真实服务端完成注册、拨号、来电、短信的**信令**(媒体未接)。用环境变量配置,`cargo run -p linefacet-desktop` 即可跑。
+- ✅ **`gui` 特性(eframe/egui + cpal + nokhwa + openh264,已在装好系统库的环境里编译通过)**：登录→注册→拨号/来电/通话/短信界面(事件驱动重绘,空闲 CPU≈0);**语音通话**(cpal 采集/播放 + G.711 + 8kHz 重采样 + RTP + 有界抖动缓冲);**视频通话**(nokhwa 摄像头 → openh264 H.264 编码 → RTP,收到的流解码后在界面显示,右上角本机预览)。用 `--features gui` 构建。
+- ✅ **SRTP 加密**(SDES,登录勾选"加密"即用;SDP 走 RTP/SAVP + a=crypto,音视频密钥贯穿到媒体层,protect/unprotect 用 RFC 3711 向量验证过的实现)。
+- ✅ **RTCP PLI/FIR 关键帧**:接通即发关键帧;收到对方 PLI/FIR → 强制 IDR;丢包 → 回发 PLI(SRTCP 下加密)。
+- ✅ **通话录音**:登录勾选后,每通电话把两路音频分别写成 `recordings/<时间>/send.wav`、`recv.wav`(8kHz 单声道)。
+- ✅ **文件短信 + emoji(对接服务端 V26.12.273000)**:注册时从 `X-LineFacet-Files` 发现文件服务;`GET /v1/numbers/{号码}` 判断对方是否分机——**只有分机才显示 emoji / 发文件按钮,外线号码只发文字**;发文件走 HTTP Digest 上传(`POST /v1/files`)+ SIP MESSAGE(`application/vnd.linefacet.file+json`),收到可下载;文件上传即在服务端留审计副本(界面已标注)。内置 emoji 面板(普通 Unicode 文本)。
+- ✅ **收藏图片当表情包**:长按/点“收藏为表情”保存收到的图片(本地存原图),在表情条点一下即可发给当前会话——服务端副本还在就复用 id,已失效(gone)则自动重传;右键可移除。
+- ✅ **收到的图片内联预览**:在“收到的文件”里直接显示缩略图(`/v1/files/{id}/preview` → egui 贴图,后台拉取)。
+- ✅ **发送前压缩图片和视频**:图片缩放到长边 1600px 并重新编码 JPEG(`image` crate);视频在**系统装有 `ffmpeg`** 时转码为 H.264/AAC(长边≤1280、CRF 28),没有 ffmpeg 则按原文件发送。
+- ✅ **通话中升级视频 / 切回语音 / 接受对方加视频**(re-INVITE):通话界面“🎥 切换到视频”“🔈 切回语音”按钮;引擎在同一对话内重协商(加/撤 `m=video`),对端中途撤视频会自动停流,**对端中途加视频会在本地视频端口上接受并进入视频**。
+- ✅ **音频输入/输出设备选择**:拨号界面可选麦克风和扬声器(`cpal` 枚举,空=系统默认),可刷新设备列表。
+- ✅ **视频通话中关闭/开启摄像头**:“🚫 关闭摄像头”停止本机摄像头(nokhwa `stop_stream`,摄像头灯灭、不再发送画面),仍能看到对方;再点“📷 开启摄像头”恢复(自动补关键帧)。与“切回语音”不同——关摄像头仍在视频通话里。
+- 🚧 后续打磨(需专门组件,暂未做):**回声消除**(需 WebRTC/Speex 等原生 DSP 库,会破坏纯 Rust 跨平台编译)、**视频码率自适应**(需 RTCP RR 丢包反馈 + 运行时改码率)。
+
+> 无头模式(可直接连你的服务端联调信令)：
+> ```bash
+> export LINEFACET_USER=1001 LINEFACET_PASS=... LINEFACET_DOMAIN=NexusLink LINEFACET_SERVER=192.168.1.9:5060
+> cargo run -p linefacet-desktop        # 然后输入 dial 1002 / sms 1002 你好 / answer / hangup / quit
+> ```
+
+## 为什么这样选型
+
+- **Rust**：无 GC、所有权模型避免悬垂与多数泄漏；引擎只用**有界缓冲**（抖动缓冲、队列都设上限），长时间通话不会内存暴涨。
+- **eframe/egui**：纯 Rust、单可执行文件（适合 AppImage），默认按需重绘，空闲不占 CPU；不内置浏览器内核，体积和内存都比 Electron 小。
+- **openh264**：Cisco 的 Constrained Baseline 实现，正好对上服务端要求的 `42e01f`。
+
+## 构建
+
+```bash
+cargo test -p linefacet-engine     # 引擎单元测试
+cargo build --release --bin linefacet
+```
+
+Linux 需要 GUI/音频/摄像头系统库（见 `.github/workflows/build.yml` 的安装列表）。
+
+## 发布产物（GitHub Actions 自动编译上传）
+
+推送 `v*` 标签即触发 `build` 工作流，产出并上传到 Release：
+
+| 平台 | 架构 | 产物 |
+|---|---|---|
+| Windows | x64 / x86 | `LineFacet-Desktop_<tag>_windows-x64.zip` / `…_x86.zip` |
+| Linux | x64 | `.deb`、`.rpm`、`.AppImage`、`.tar.gz` |
+| Linux | x86 | `.tar.gz`（便携，尽力支持） |
+
+- **AppImage** 打包了依赖库，可在主流发行版及**银河麒麟 / 统信 UOS / Deepin** 上直接运行。
+- `.deb` 适用于 Debian/Ubuntu/Deepin/UOS/麒麟，`.rpm` 适用于 RHEL/openEuler/麒麟。
+- 为兼容较老系统（麒麟/UOS 的 glibc），Linux 在 `ubuntu-22.04` 上构建。
+- 每次发布附 **`SHA256SUMS.txt`** 校验文件。校验：`sha256sum -c SHA256SUMS.txt`。
+
+## 许可
+
+GPL-3.0-only，作者 戴戴的Linux (StephenJose-Dai)。
