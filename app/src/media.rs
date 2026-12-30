@@ -293,7 +293,7 @@ fn build_output<F>(
 where
     F: FnMut(usize) -> Vec<f32> + Send + 'static,
 {
-    let err = |e| eprintln!("输出音频错误：{e}");
+    let err = |e| eprintln!("{}{e}", crate::i18n::tr("输出音频错误："));
     let conf: cpal::StreamConfig = cfg.config();
     match cfg.sample_format() {
         cpal::SampleFormat::F32 => dev.build_output_stream(
@@ -328,7 +328,7 @@ fn build_input<F>(
 where
     F: FnMut(Vec<i16>) + Send + 'static,
 {
-    let err = |e| eprintln!("输入音频错误：{e}");
+    let err = |e| eprintln!("{}{e}", crate::i18n::tr("输入音频错误："));
     let dev_rate = cfg.sample_rate().0;
     let ch = cfg.channels() as usize;
     let conf: cpal::StreamConfig = cfg.config();

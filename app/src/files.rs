@@ -103,9 +103,9 @@ impl FileClient {
         let uri = format!("/v1/files?name={}", percent(name));
         match self.request("POST", &uri, Some(bytes)) {
             Ok((201, body)) => {
-                parse_info(&String::from_utf8_lossy(&body)).ok_or_else(|| "上传响应无法解析".into())
+                parse_info(&String::from_utf8_lossy(&body)).ok_or_else(|| crate::i18n::tr("上传响应无法解析"))
             }
-            Ok((code, body)) => Err(format!("上传失败 {code}: {}", err_msg(&body))),
+            Ok((code, body)) => Err(http_err(code, &body)),
             Err(e) => Err(e),
         }
     }
@@ -113,7 +113,7 @@ impl FileClient {
     pub fn download(&mut self, id: &str) -> Result<Vec<u8>, String> {
         match self.request("GET", &format!("/v1/files/{}", percent(id)), None) {
             Ok((200, body)) => Ok(body),
-            Ok((code, body)) => Err(format!("下载失败 {code}: {}", err_msg(&body))),
+            Ok((code, body)) => Err(http_err(code, &body)),
             Err(e) => Err(e),
         }
     }
@@ -121,7 +121,7 @@ impl FileClient {
     pub fn preview(&mut self, id: &str) -> Result<Vec<u8>, String> {
         match self.request("GET", &format!("/v1/files/{}/preview", percent(id)), None) {
             Ok((200, body)) => Ok(body),
-            Ok((code, _)) => Err(format!("预览不可用 {code}")),
+            Ok((code, _)) => Err(format!("HTTP {code}")),
             Err(e) => Err(e),
         }
     }
@@ -138,6 +138,16 @@ fn read_body(resp: ureq::Response) -> Vec<u8> {
     let mut v = Vec::new();
     let _ = std::io::Read::read_to_end(&mut resp.into_reader(), &mut v);
     v
+}
+
+/// "HTTP 413: <server message>" — the caller adds the localized action ("上传失败：").
+fn http_err(code: u16, body: &[u8]) -> String {
+    let m = err_msg(body);
+    if m.is_empty() {
+        format!("HTTP {code}")
+    } else {
+        format!("HTTP {code}: {}", crate::i18n::tr_dyn(&m))
+    }
 }
 
 fn err_msg(body: &[u8]) -> String {

@@ -57,7 +57,7 @@ impl VideoCall {
             let coff = camera_off.clone();
             thread::spawn(move || {
                 if let Err(e) = capture_encode_loop(sock, &stop, local_frame, tx, fk, coff) {
-                    eprintln!("视频采集/编码停止：{e}");
+                    eprintln!("{}{e}", crate::i18n::tr("视频采集/编码停止："));
                 }
             });
         }
@@ -68,7 +68,7 @@ impl VideoCall {
             let pli_tx = keys.map(|(local, _)| Srtp::new(&local).unwrap());
             thread::spawn(move || {
                 if let Err(e) = recv_decode_loop(sock, &stop, remote_frame, rx, rtcp, pli_tx) {
-                    eprintln!("视频解码停止：{e}");
+                    eprintln!("{}{e}", crate::i18n::tr("视频解码停止："));
                 }
             });
         }

@@ -1,0 +1,88 @@
+视频采集/编码停止：	Video capture/encoding stopped: 
+视频解码停止：	Video decoding stopped: 
+呼叫失败	Call failed
+对方挂断	The other party hung up
+对方取消	Caller canceled
+本端挂断	You hung up
+已拒接	Declined
+跟随系统	Follow system
+简体中文	
+繁體中文	
+上传响应无法解析	Can’t parse the upload response
+设置环境变量后再运行：\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\n命令：dial <分机> | video <分机> | sms <分机> <内容> | answer | vanswer | hangup | quit	Set the environment variables, then run:\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\nCommands: dial <ext> | video <ext> | sms <ext> <text> | answer | vanswer | hangup | quit
+已发送注册请求。输入命令（dial/video/sms/answer/vanswer/hangup/quit）：	Registration request sent. Enter a command (dial/video/sms/answer/vanswer/hangup/quit):
+未知命令	Unknown command
+输出音频错误：	Audio output error: 
+输入音频错误：	Audio input error: 
+服务器地址无效	Invalid server address
+正在注册…	Registering…
+已发送注册请求	Registration request sent
+无法建立 UDP：	Can’t set up UDP: 
+读取文件失败：	Couldn’t read file: 
+已发送文件 	Sent file 
+ 给 	 to 
+上传失败：	Upload failed: 
+已下载到 	Downloaded to 
+保存失败：	Save failed: 
+下载失败：	Download failed: 
+已收藏表情 	Saved sticker 
+收藏下载失败：	Couldn’t download for favorite: 
+该表情已失效	This sticker is no longer available
+表情发送失败：	Couldn’t send sticker: 
+已发送表情给 	Sent sticker to 
+已注册	Registered
+注册成功	Registered successfully
+文件短信已开启	File messaging enabled
+服务端未开启文件短信	The server hasn’t enabled file messaging
+注册失败 	Registration failed 
+对方振铃…	Ringing…
+对方振铃	Ringing
+已接通 · 音频 	Connected · audio 
+(加密)	(encrypted)
+ · 视频 	 · video 
+音频启动失败：	Couldn’t start audio: 
+视频启动失败：	Couldn’t start video: 
+来电：	Incoming: 
+（视频）	 (video)
+通话结束：	Call ended: 
+短信 	SMS 
+收到文件 	File from 
+字节	bytes
+LineFacet 桌面软电话	LineFacet Desktop Softphone
+分机号	Extension
+密码	Password
+认证域	Realm
+服务器 host:port	Server host:port
+本地端口	Local port
+加密 (SRTP)	Encryption (SRTP)
+音视频使用 SRTP	Use SRTP for audio/video
+录音	Recording
+通话录音到 recordings/	Record calls to recordings/
+连接并注册	Connect and register
+接听	Answer
+视频接听	Answer with video
+拒接	Decline
+本机预览	Self preview
+🎥 切换到视频	🎥 Switch to video
+📷 开启摄像头	📷 Turn on camera
+🚫 关闭摄像头	🚫 Turn off camera
+🔈 切回语音	🔈 Switch to voice
+挂断	Hang up
+麦克风	Microphone
+默认	Default
+扬声器	Speaker
+刷新设备列表	Refresh device list
+拨号	Dialer
+📞 呼叫	📞 Call
+🎥 视频呼叫	🎥 Video call
+短信	Messages
+发给	To
+发送短信	Send message
+📎 发送图片/录音/视频/文件	📎 Send image / audio / video / file
+文件会上传到服务端并保存，供审计调阅。	Files are uploaded to the server and stored for audit.
+表情（收藏的图片）	Stickers (favorited images)
+对方为外线或服务号码，仅支持文字短信。	The other party is an outside or service number; text only.
+收到的文件	Received files
+下载	Download
+收藏为表情	Save as sticker
+日志	Log

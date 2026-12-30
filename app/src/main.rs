@@ -10,6 +10,8 @@ mod files;
 #[cfg(feature = "gui")]
 mod gui;
 #[cfg(feature = "gui")]
+mod i18n;
+#[cfg(feature = "gui")]
 mod media;
 #[cfg(feature = "gui")]
 mod mediaprep;
