@@ -145,7 +145,10 @@ jobs:
           T: ${{ matrix.target }}
         run: |
           mkdir -p dist
-          cargo install cargo-deb cargo-generate-rpm --locked
+          # The packaging tools run on this machine, so build them without the 32-bit pkg-config
+          # settings: otherwise lzma-sys (in cargo-deb) finds the i386 liblzma and fails to link.
+          env -u PKG_CONFIG_ALLOW_CROSS -u PKG_CONFIG_PATH -u PKG_CONFIG_LIBDIR -u OPENH264_NO_ASM \
+            cargo install cargo-deb cargo-generate-rpm --locked
           cargo deb -p linefacet-desktop --no-build --no-strip --target "$T"
           cp "target/$T/debian/"*.deb "dist/LineFacet-Desktop_${VERSION}_${{ matrix.deb }}.deb"
           cargo generate-rpm -p app --target "$T" -a "${{ matrix.rpm }}"
