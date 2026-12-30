@@ -34,26 +34,55 @@ serde_json = { version = "1", optional = true }
 [target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]
 eframe = { version = "0.29", optional = true, features = ["wgpu"] }
 
+# Icon and version info inside linefacet.exe (see build.rs).
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 # --- Debian/Ubuntu/Deepin/UOS/Kylin (.deb) ---
+# The window, OpenGL and keyboard libraries are loaded at run time, so they are listed by hand.
+# "a | b" covers the t64 renames in Ubuntu 24.04 / Debian 13. A CJK font is recommended so
+# Chinese never shows as boxes.
 [package.metadata.deb]
 maintainer = "戴戴的Linux (StephenJose-Dai)"
 copyright = "2026, 戴戴的Linux"
 license-file = ["../LICENSE", "0"]
-extended-description = "LineFacet 桌面软电话：注册 SIP 分机，支持 PCMA/PCMU 语音与 H.264 视频通话、短信、录音。兼容主流 Linux 及银河麒麟、统信 UOS、Deepin。"
+extended-description = "LineFacet 桌面软电话：界面与手机版一致。注册 SIP 分机，语音与 H.264 视频通话、分机多方会议、短信与文件、联系人、通话记录和录音。兼容主流 Linux 及银河麒麟、统信 UOS、Deepin。"
 section = "comm"
 priority = "optional"
+depends = "libc6, libasound2 | libasound2t64, libgl1 | libegl1, libxkbcommon0, libx11-6, libxcursor1, libxi6, libxrandr2"
+recommends = "fonts-noto-cjk | fonts-wqy-microhei | fonts-wqy-zenhei, xdg-utils"
 assets = [
     ["target/release/linefacet", "usr/bin/", "755"],
     ["../packaging/linefacet.desktop", "usr/share/applications/", "644"],
-    ["../packaging/linefacet.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["../packaging/linux/io.github.stephenjosedai.LineFacet.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["../packaging/linux/icons/16x16/linefacet.png", "usr/share/icons/hicolor/16x16/apps/", "644"],
+    ["../packaging/linux/icons/24x24/linefacet.png", "usr/share/icons/hicolor/24x24/apps/", "644"],
+    ["../packaging/linux/icons/32x32/linefacet.png", "usr/share/icons/hicolor/32x32/apps/", "644"],
+    ["../packaging/linux/icons/48x48/linefacet.png", "usr/share/icons/hicolor/48x48/apps/", "644"],
+    ["../packaging/linux/icons/64x64/linefacet.png", "usr/share/icons/hicolor/64x64/apps/", "644"],
+    ["../packaging/linux/icons/128x128/linefacet.png", "usr/share/icons/hicolor/128x128/apps/", "644"],
+    ["../packaging/linux/icons/256x256/linefacet.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["../packaging/linux/icons/512x512/linefacet.png", "usr/share/icons/hicolor/512x512/apps/", "644"],
 ]
 
-# --- RHEL/openEuler/Kylin (.rpm) ---
+# --- RHEL/Fedora/openEuler/Kylin (.rpm) ---
 [package.metadata.generate-rpm]
 summary = "LineFacet desktop softphone"
 license = "GPL-3.0-only"
+url = "https://github.com/StephenJose-Dai"
 assets = [
     { source = "target/release/linefacet", dest = "/usr/bin/linefacet", mode = "755" },
     { source = "packaging/linefacet.desktop", dest = "/usr/share/applications/linefacet.desktop", mode = "644" },
-    { source = "packaging/linefacet.png", dest = "/usr/share/icons/hicolor/256x256/apps/linefacet.png", mode = "644" },
+    { source = "packaging/linux/io.github.stephenjosedai.LineFacet.metainfo.xml", dest = "/usr/share/metainfo/io.github.stephenjosedai.LineFacet.metainfo.xml", mode = "644" },
+    { source = "packaging/linux/icons/16x16/linefacet.png", dest = "/usr/share/icons/hicolor/16x16/apps/linefacet.png", mode = "644" },
+    { source = "packaging/linux/icons/24x24/linefacet.png", dest = "/usr/share/icons/hicolor/24x24/apps/linefacet.png", mode = "644" },
+    { source = "packaging/linux/icons/32x32/linefacet.png", dest = "/usr/share/icons/hicolor/32x32/apps/linefacet.png", mode = "644" },
+    { source = "packaging/linux/icons/48x48/linefacet.png", dest = "/usr/share/icons/hicolor/48x48/apps/linefacet.png", mode = "644" },
+    { source = "packaging/linux/icons/64x64/linefacet.png", dest = "/usr/share/icons/hicolor/64x64/apps/linefacet.png", mode = "644" },
+    { source = "packaging/linux/icons/128x128/linefacet.png", dest = "/usr/share/icons/hicolor/128x128/apps/linefacet.png", mode = "644" },
+    { source = "packaging/linux/icons/256x256/linefacet.png", dest = "/usr/share/icons/hicolor/256x256/apps/linefacet.png", mode = "644" },
+    { source = "packaging/linux/icons/512x512/linefacet.png", dest = "/usr/share/icons/hicolor/512x512/apps/linefacet.png", mode = "644" },
 ]
+
+[package.metadata.generate-rpm.recommends]
+google-noto-sans-cjk-fonts = "*"

@@ -2,8 +2,11 @@ name: 编译与发布 LineFacet Desktop
 
 # Same flow as the Android client: fill in the version and release notes, then choose to build and
 # publish, or build only. The version is written into Cargo.toml before compiling, so the program
-# (window title / --version), the .deb and the .rpm all carry it.
+# (window title / --version, the exe's Properties), the installers all carry it.
 #
+# Only installers are published, no portable builds:
+#   Windows: setup wizard (Inno Setup) for x64 / x86 / ARM64
+#   Linux:   .deb and .rpm for x64 / x86 / ARM64
 # Targets: Windows x64 / x86 / ARM64, Linux x64 / x86 / ARM64. ARM builds run natively on GitHub's
 # arm64 runners (ubuntu-22.04-arm, windows-11-arm), so no cross sysroot is needed.
 on:
@@ -62,7 +65,7 @@ jobs:
           [ -n "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ] || { echo "::error::更新内容不能为空"; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
-  # ---------------- Linux: portable tarball (all), .deb/.rpm/AppImage (x64, arm64) ----------------
+  # ---------------- Linux: .deb + .rpm installers ----------------
   linux:
     name: Linux ${{ matrix.arch }}
     needs: prepare
@@ -72,9 +75,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x64,   runner: ubuntu-22.04,     target: x86_64-unknown-linux-gnu,  cross32: false, packages: true, deb: amd64, rpm: x86_64,  appimage: x86_64 }
-          - { arch: arm64, runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, cross32: false, packages: true, deb: arm64, rpm: aarch64, appimage: aarch64 }
-          - { arch: x86,   runner: ubuntu-22.04,     target: i686-unknown-linux-gnu,    cross32: true,  packages: false }
+          - { arch: x64,   runner: ubuntu-22.04,     target: x86_64-unknown-linux-gnu,  cross32: false, deb: amd64, rpm: x86_64 }
+          - { arch: arm64, runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, cross32: false, deb: arm64, rpm: aarch64 }
+          - { arch: x86,   runner: ubuntu-22.04,     target: i686-unknown-linux-gnu,    cross32: true,  deb: i386,  rpm: i686 }
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
     defaults:
@@ -137,43 +140,26 @@ jobs:
             || strings "target/${{ matrix.target }}/release/linefacet" | grep -qF "$VERSION" \
             || { echo "::error::程序里没有写入版本号 $VERSION"; exit 1; }
 
-      - name: 便携版 tar.gz
-        run: |
-          mkdir -p dist stage/linefacet
-          cp "target/${{ matrix.target }}/release/linefacet" stage/linefacet/
-          cp README.md LICENSE packaging/linefacet.desktop packaging/linefacet.png stage/linefacet/ 2>/dev/null || true
-          tar -C stage -czf "dist/LineFacet-Desktop_${VERSION}_linux-${{ matrix.arch }}.tar.gz" linefacet
-
-      - name: 安装包（.deb / .rpm / AppImage）
-        if: ${{ matrix.packages }}
+      - name: 安装包（.deb / .rpm）
         env:
-          APPIMAGE_EXTRACT_AND_RUN: "1"
+          T: ${{ matrix.target }}
         run: |
-          # cargo-deb / generate-rpm expect the binary at target/release.
-          mkdir -p target/release
-          cp "target/${{ matrix.target }}/release/linefacet" target/release/linefacet
+          mkdir -p dist
           cargo install cargo-deb cargo-generate-rpm --locked
-          cargo deb -p linefacet-desktop --no-build --no-strip
-          cp target/debian/*.deb "dist/LineFacet-Desktop_${VERSION}_${{ matrix.deb }}.deb"
-          cargo generate-rpm -p app
-          cp target/generate-rpm/*.rpm "dist/LineFacet-Desktop_${VERSION}_${{ matrix.rpm }}.rpm"
-          curl -fL -o linuxdeploy "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-${{ matrix.appimage }}.AppImage"
-          chmod +x linuxdeploy
-          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/256x256/apps
-          cp target/release/linefacet AppDir/usr/bin/
-          cp packaging/linefacet.desktop AppDir/usr/share/applications/
-          cp packaging/linefacet.png AppDir/usr/share/icons/hicolor/256x256/apps/
-          ./linuxdeploy --appdir AppDir --output appimage \
-            --desktop-file packaging/linefacet.desktop --icon-file packaging/linefacet.png
-          mv ./*.AppImage "dist/LineFacet-Desktop_${VERSION}_${{ matrix.appimage }}.AppImage"
+          cargo deb -p linefacet-desktop --no-build --no-strip --target "$T"
+          cp "target/$T/debian/"*.deb "dist/LineFacet-Desktop_${VERSION}_${{ matrix.deb }}.deb"
+          cargo generate-rpm -p app --target "$T" -a "${{ matrix.rpm }}"
+          cp "target/$T/generate-rpm/"*.rpm "dist/LineFacet-Desktop_${VERSION}_${{ matrix.rpm }}.rpm"
+          dpkg-deb -I dist/*.deb
+          dpkg-deb -c dist/*.deb | grep -q usr/bin/linefacet || { echo "::error::.deb 里没有程序"; exit 1; }
 
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-${{ matrix.arch }}
+          name: pkg-linux-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
 
-  # ---------------- Windows: zip (x64, x86, ARM64) ----------------
+  # ---------------- Windows: compile (x64, x86, ARM64); the installers are made below ----------------
   windows:
     name: Windows ${{ matrix.arch }}
     needs: prepare
@@ -222,23 +208,64 @@ jobs:
           $text = [Text.Encoding]::ASCII.GetString($bytes)
           if (-not $text.Contains("$env:VERSION")) { Write-Output "::error::程序里没有写入版本号 $env:VERSION"; exit 1 }
 
-      - name: 打包 zip
+      - name: 交给安装包步骤
         run: |
-          New-Item -ItemType Directory -Force dist, stage\LineFacet | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/linefacet.exe" stage\LineFacet\
-          Copy-Item README.md, LICENSE stage\LineFacet\ -ErrorAction SilentlyContinue
-          Compress-Archive -Path stage\LineFacet\* -DestinationPath "dist/LineFacet-Desktop_$($env:VERSION)_windows-${{ matrix.arch }}.zip"
+          New-Item -ItemType Directory -Force bin | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/linefacet.exe" bin\
 
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-${{ matrix.arch }}
-          path: dist/*
+          name: bin-windows-${{ matrix.arch }}
+          path: bin/linefacet.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  # ---------------- Windows: setup wizards (one Inno Setup job makes all three) ----------------
+  windows-setup:
+    name: Windows 安装包
+    needs: [prepare, windows]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-windows-*
+          path: bin
+
+      - name: Inno Setup
+        run: |
+          choco install innosetup -y --no-progress
+          $iscc = Get-ChildItem 'C:\Program Files*\Inno Setup*\ISCC.exe' | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $iscc) { Write-Output "::error::没有找到 ISCC.exe"; exit 1 }
+          Write-Output "ISCC=$($iscc.FullName)" >> $env:GITHUB_ENV
+          Write-Output "Inno Setup: $($iscc.FullName)"
+
+      - name: 生成安装向导（x64 / x86 / ARM64）
+        run: |
+          foreach ($arch in 'x64', 'x86', 'arm64') {
+            $exe = Resolve-Path "bin/bin-windows-$arch/linefacet.exe"
+            & $env:ISCC /Q "/DAppVersion=$env:VERSION" "/DArch=$arch" "/DSourceExe=$exe" packaging\windows\linefacet.iss
+            if ($LASTEXITCODE -ne 0) { Write-Output "::error::$arch 安装包生成失败"; exit 1 }
+          }
+          Get-ChildItem dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-windows
+          path: dist/*-setup.exe
           if-no-files-found: error
 
   # ---------------- Collect, hash, then publish (or keep as a build artifact) ----------------
   release:
     name: ${{ inputs.mode }} ${{ needs.prepare.outputs.version }}
-    needs: [prepare, linux, windows]
+    needs: [prepare, linux, windows-setup]
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -254,6 +281,7 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          pattern: pkg-*
           path: artifacts
 
       - name: 汇总、校验、生成更新说明

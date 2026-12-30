@@ -15,10 +15,15 @@ use linefacet_engine::messaging::FileInfo;
 
 use crate::files::FileClient;
 use crate::i18n::tr;
+use crate::records::{self, CallRec, Contact, Msg};
+
+#[path = "ui.rs"]
+mod ui;
 use crate::media::{AudioCall, Keys};
 use crate::udp::{self, Command};
 use crate::video::{FrameSlot, VideoCall};
 use linefacet_engine::conference::{self as conf, Caps, Info, Upgrade};
+use ui::Page;
 
 /// A small built-in emoji palette (rich feature; sent as ordinary Unicode text).
 const EMOJI: &[&str] = &[
@@ -171,7 +176,28 @@ struct Fav {
 }
 
 fn stickers_dir() -> std::path::PathBuf {
-    std::path::PathBuf::from("stickers")
+    crate::paths::sub("stickers")
+}
+
+/// A server-supplied file name made safe to save: no directories, no reserved characters, not empty.
+fn safe_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
+    let clean: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let clean = clean.trim().trim_matches('.').to_string();
+    if clean.is_empty() {
+        "file".to_string()
+    } else {
+        clean.chars().take(120).collect()
+    }
 }
 fn load_favorites() -> Vec<Fav> {
     let txt = std::fs::read_to_string(stickers_dir().join("favorites.json")).unwrap_or_default();
@@ -265,6 +291,31 @@ struct App {
     call_peer: String, // who the current call is with (the dialled number or the caller)
     pending_conf: Option<(std::time::Instant, String, Option<u16>)>, // two-party -> conference: dial after BYE
     upgrade: Option<Upgrade>,
+    // the phone-style screens (ui.rs)
+    page: Page,
+    icons: Option<std::rc::Rc<crate::theme::Icons>>,
+    fonts_ok: bool,
+    muted: bool,
+    dialing: bool, // outgoing call not answered yet (call screen shows "正在呼叫…")
+    call_incoming: bool, // for the call log
+    call_video: bool,
+    call_at: u64,
+    call_started: Option<std::time::Instant>,
+    calls: Vec<CallRec>,
+    calls_seen: u64, // missed-call badge counts calls after this
+    messages: Vec<Msg>,
+    messages_dirty: bool,
+    chat_peer: String,
+    new_chat: bool,
+    show_emoji: bool,
+    contacts: Vec<Contact>,
+    contact_sel: Option<usize>,
+    contact_edit: Contact,
+    contact_search: String,
+    editing: bool,
+    show_add: bool,
+    ringer: Option<crate::media::Ringer>,
+    preview_ring: Option<(crate::media::Ringer, std::time::Instant)>,
 }
 
 impl Default for App {
@@ -330,11 +381,68 @@ impl Default for App {
             call_peer: String::new(),
             pending_conf: None,
             upgrade: None,
+            page: Page::Dial,
+            icons: None,
+            fonts_ok: true,
+            muted: false,
+            dialing: false,
+            call_incoming: false,
+            call_video: false,
+            call_at: 0,
+            call_started: None,
+            calls: records::load_calls(),
+            calls_seen: records::unix_now(),
+            messages: records::load_messages(),
+            messages_dirty: false,
+            chat_peer: String::new(),
+            new_chat: false,
+            show_emoji: false,
+            contacts: records::load_contacts(),
+            contact_sel: None,
+            contact_edit: Contact::default(),
+            contact_search: String::new(),
+            editing: false,
+            show_add: false,
+            ringer: None,
+            preview_ring: None,
         }
+        .with_saved_account()
     }
 }
 
 impl App {
+    /// The sign-in fields from last time (the password is never stored).
+    fn with_saved_account(mut self) -> Self {
+        if let Some(a) = records::load_account() {
+            if !a.user.is_empty() {
+                self.user = a.user;
+            }
+            if !a.domain.is_empty() {
+                self.domain = a.domain;
+            }
+            if !a.server.is_empty() {
+                self.server = a.server;
+            }
+            if !a.local_port.is_empty() {
+                self.local_port = a.local_port;
+            }
+            self.secure = a.secure;
+            self.record = a.record;
+        }
+        self
+    }
+
+    fn save_account(&self) {
+        records::save_account(&records::Account {
+            user: self.user.trim().to_string(),
+            domain: self.domain.trim().to_string(),
+            server: self.server.trim().to_string(),
+            local_port: self.local_port.trim().to_string(),
+            secure: self.secure,
+            record: self.record,
+        });
+    }
+
     fn note(&mut self, s: impl Into<String>) {
         self.log.push(s.into());
         if self.log.len() > 200 {
@@ -363,6 +471,7 @@ impl App {
             local_port: self.local_port.trim().parse().unwrap_or(5080),
             secure: self.secure,
         };
+        self.save_account();
         self.send(Command::Quit); // a previous worker frees its port first
         self.worker = None;
         self.upgrade = None;
@@ -370,7 +479,7 @@ impl App {
             Ok(w) => {
                 self.worker = Some(w);
                 self.screen = Screen::Registering;
-                self.status = tr("正在注册…").into();
+                self.status = tr("正在注册…");
                 self.note(tr("已发送注册请求"));
             }
             Err(e) => self.note(format!("{}{e}", tr("无法建立 UDP："))),
@@ -383,6 +492,35 @@ impl App {
 
     /// Everything that ends a call locally or remotely: media down, state cleared.
     fn end_call(&mut self, reason: String) {
+        self.ringer = None;
+        if (self.in_call || self.dialing || self.incoming.is_some()) && !self.call_peer.is_empty() {
+            self.calls.push(CallRec {
+                peer: self.call_peer.clone(),
+                incoming: self.call_incoming,
+                video: self.call_video,
+                at: if self.call_at > 0 {
+                    self.call_at
+                } else {
+                    records::unix_now()
+                },
+                secs: self
+                    .call_started
+                    .map(|t| t.elapsed().as_secs())
+                    .unwrap_or(0),
+                outcome: reason.clone(),
+                conference: self
+                    .conference
+                    .as_ref()
+                    .map(|c| c.id.clone())
+                    .unwrap_or_default(),
+            });
+            records::save_calls(&mut self.calls);
+        }
+        self.dialing = false;
+        self.call_started = None;
+        self.muted = false;
+        self.show_add = false;
+        self.camera_off = false;
         self.in_call = false;
         self.incoming = None;
         self.audio = None; // drops AudioCall -> stops streams and threads
@@ -442,7 +580,7 @@ impl App {
             }
         }
         let target = list.join("*");
-        self.call_peer = target.clone();
+        self.begin_outgoing(&target, video);
         self.conf_input.clear();
         self.send(Command::DialConference {
             target,
@@ -644,10 +782,13 @@ impl App {
             c.login();
             match c.download(&id) {
                 Ok(b) => {
-                    let _ = std::fs::create_dir_all("downloads");
-                    let p = format!("downloads/{name}");
+                    let p = crate::paths::downloads().join(safe_name(&name));
                     match std::fs::write(&p, &b) {
-                        Ok(_) => log.lock().unwrap().push(format!("{}{p}", tr("已下载到 "))),
+                        Ok(_) => {
+                            log.lock()
+                                .unwrap()
+                                .push(format!("{}{}", tr("已下载到 "), p.display()))
+                        }
                         Err(e) => log.lock().unwrap().push(format!("{}{e}", tr("保存失败："))),
                     }
                 }
@@ -722,7 +863,7 @@ impl App {
                 None => {
                     let bytes = std::fs::read(stickers_dir().join(&id)).unwrap_or_default();
                     if bytes.is_empty() {
-                        log.lock().unwrap().push(tr("该表情已失效").into());
+                        log.lock().unwrap().push(tr("该表情已失效"));
                         return;
                     }
                     match c.upload(&name, &bytes) {
@@ -792,7 +933,7 @@ impl App {
                     self.conf_caps = conference;
                     self.upgrade = None;
                     self.screen = Screen::Ready;
-                    self.status = tr("已注册").into();
+                    self.status = tr("已注册");
                     self.note(tr("注册成功"));
                     // Discover the file service; its base URL uses the SIP server host.
                     let host = self.server.split(':').next().unwrap_or("").to_string();
@@ -810,11 +951,19 @@ impl App {
                     self.note(format!("{}{c}", tr("注册失败 ")));
                 }
                 Event::Ringing => {
-                    self.status = tr("对方振铃…").into();
+                    self.status = tr("对方振铃…");
                     self.note(tr("对方振铃"));
                 }
                 Event::Connected { audio, video } => {
                     self.in_call = true;
+                    self.dialing = false;
+                    self.ringer = None;
+                    self.incoming = None;
+                    self.call_started
+                        .get_or_insert_with(std::time::Instant::now);
+                    if video.is_some() {
+                        self.call_video = true;
+                    }
                     let secure = audio.local_key.is_some();
                     self.status = format!(
                         "{}{}:{}{}{}",
@@ -838,7 +987,12 @@ impl App {
                     );
                     self.note(self.status.clone());
                     let rec_dir = if self.record {
-                        Some(format!("recordings/{}", now_stamp()))
+                        Some(
+                            crate::paths::sub("recordings")
+                                .join(now_stamp().to_string())
+                                .to_string_lossy()
+                                .to_string(),
+                        )
                     } else {
                         None
                     };
@@ -912,6 +1066,14 @@ impl App {
                 Event::ConferenceRefused(t) => self.note(crate::i18n::tr_dyn(&t)),
                 Event::Incoming { from, video } => {
                     self.call_peer = from.clone();
+                    self.call_incoming = true;
+                    self.call_video = video;
+                    self.call_at = records::unix_now();
+                    self.call_started = None;
+                    self.muted = false;
+                    if self.ringer.is_none() {
+                        self.ringer = crate::media::Ringer::start(self.audio_out.as_deref());
+                    }
                     self.note(format!(
                         "{}{from}{}",
                         tr("来电："),
@@ -927,7 +1089,19 @@ impl App {
                     let r = crate::i18n::tr_dyn(&r);
                     self.end_call(r);
                 }
-                Event::Sms { from, text } => self.note(format!("{}{from}: {text}", tr("短信 "))),
+                Event::Sms { from, text } => {
+                    self.note(format!("{}{from}: {text}", tr("短信 ")));
+                    let read = self.page == Page::Sms && self.chat_peer == from;
+                    self.messages.push(Msg {
+                        peer: from,
+                        me: false,
+                        at: records::unix_now(),
+                        text,
+                        file: None,
+                        read,
+                    });
+                    self.messages_dirty = true;
+                }
                 Event::File {
                     from,
                     info,
@@ -943,6 +1117,21 @@ impl App {
                             info.size,
                             tr("字节")
                         ));
+                        let read = self.page == Page::Sms && self.chat_peer == from;
+                        self.messages.push(Msg {
+                            peer: from.clone(),
+                            me: false,
+                            at: records::unix_now(),
+                            text: String::new(),
+                            file: Some((
+                                info.id.clone(),
+                                info.name.clone(),
+                                info.kind.clone(),
+                                info.size,
+                            )),
+                            read,
+                        });
+                        self.messages_dirty = true;
                         self.received.push((from, info));
                         if self.received.len() > 50 {
                             self.received.remove(0);
@@ -961,6 +1150,7 @@ impl eframe::App for App {
             let now = std::time::Instant::now();
             if now >= at {
                 self.pending_conf = None;
+                self.begin_outgoing(&target, video.is_some());
                 self.send(Command::DialConference { target, video });
             } else {
                 ctx.request_repaint_after(at - now);
@@ -976,389 +1166,21 @@ impl eframe::App for App {
             self.note(l);
         }
 
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading(tr("LineFacet 桌面软电话"));
-                ui.weak(format!("v{}", env!("CARGO_PKG_VERSION")));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Language: Follow system / 简体中文 / 繁體中文 / English. Native names stay native;
-                    // only the "follow system" label follows the current UI language.
-                    let opts = crate::i18n::options();
-                    let cur = opts
-                        .iter()
-                        .find(|(c, _)| *c == self.lang_pref)
-                        .map(|(c, n)| if *c == "auto" { tr(n) } else { n.to_string() })
-                        .unwrap_or_else(|| tr("跟随系统"));
-                    egui::ComboBox::from_id_salt("lang")
-                        .selected_text(cur)
-                        .show_ui(ui, |ui| {
-                            for (code, name) in opts {
-                                let label = if code == "auto" {
-                                    tr(name)
-                                } else {
-                                    name.to_string()
-                                };
-                                if ui.selectable_label(self.lang_pref == code, label).clicked() {
-                                    self.lang_pref = code.to_string();
-                                    crate::i18n::save_pref(code);
-                                    crate::i18n::apply_pref(code);
-                                }
-                            }
-                        });
-                });
-            });
-            ui.separator();
-            if let Some(u) = self.upgrade.clone() {
-                ui.group(|ui| {
-                    ui.colored_label(egui::Color32::from_rgb(0xe5, 0x48, 0x4d), tr_upgrade(&u));
-                    if !u.minimum.is_empty() {
-                        ui.label(format!("{}{}", tr("最低版本："), u.minimum));
-                    }
-                    ui.label(format!("{}{}", tr("当前版本："), env!("CARGO_PKG_VERSION")));
-                    ui.small(tr("账号和密码已保留，更新后重新打开即可登录。"));
-                    ui.horizontal(|ui| {
-                        if !u.url.is_empty() && ui.button(tr("去更新")).clicked() {
-                            ctx.open_url(egui::OpenUrl::new_tab(&u.url));
-                        }
-                        if ui.button(tr("重试")).clicked() {
-                            self.upgrade = None;
-                            self.status = tr("正在注册…");
-                            self.send(Command::Register);
-                        }
-                        if ui.button(tr("返回登录")).clicked() {
-                            self.send(Command::Quit);
-                            self.worker = None;
-                            self.upgrade = None;
-                            self.screen = Screen::Login;
-                        }
-                    });
-                });
-                ui.separator();
-            }
-            if self.screen == Screen::Login {
-                egui::Grid::new("login").num_columns(2).show(ui, |ui| {
-                    ui.label(tr("分机号"));
-                    ui.text_edit_singleline(&mut self.user);
-                    ui.end_row();
-                    ui.label(tr("密码"));
-                    ui.add(egui::TextEdit::singleline(&mut self.pass).password(true));
-                    ui.end_row();
-                    ui.label(tr("认证域"));
-                    ui.text_edit_singleline(&mut self.domain);
-                    ui.end_row();
-                    ui.label(tr("服务器 host:port"));
-                    ui.text_edit_singleline(&mut self.server);
-                    ui.end_row();
-                    ui.label(tr("本地端口"));
-                    ui.text_edit_singleline(&mut self.local_port);
-                    ui.end_row();
-                    ui.label(tr("加密 (SRTP)"));
-                    ui.checkbox(&mut self.secure, tr("音视频使用 SRTP"));
-                    ui.end_row();
-                    ui.label(tr("录音"));
-                    ui.checkbox(&mut self.record, tr("通话录音到 recordings/"));
-                    ui.end_row();
-                });
-                if ui.button(tr("连接并注册")).clicked() {
-                    self.connect();
-                }
-            } else {
-                ui.label(&self.status);
-                ui.separator();
-
-                if let Some(inc) = &self.incoming {
-                    let (from, video) = (inc.from.clone(), inc.video);
-                    let invited = self.conference.is_some();
-                    ui.group(|ui| {
-                        if invited {
-                            ui.label(format!(
-                                "{from} {}{}",
-                                tr("邀请您参加会议"),
-                                if video {
-                                    tr("（视频）")
-                                } else {
-                                    String::new()
-                                }
-                            ));
-                        } else {
-                            ui.label(format!(
-                                "{}{from}{}",
-                                tr("来电："),
-                                if video {
-                                    tr("（视频）")
-                                } else {
-                                    String::new()
-                                }
-                            ));
-                        }
-                        ui.horizontal(|ui| {
-                            if ui.button(tr("接听")).clicked() {
-                                self.send(Command::Answer { video: None });
-                                self.incoming = None;
-                            }
-                            if video && ui.button(tr("视频接听")).clicked() {
-                                self.send(Command::Answer { video: Some(40002) });
-                                self.incoming = None;
-                            }
-                            if ui.button(tr("拒接")).clicked() {
-                                self.send(Command::Decline);
-                                self.incoming = None;
-                            }
-                        });
-                    });
-                }
-
-                if self.in_call {
-                    if let Some(t) = &self.remote_tex {
-                        ui.add(
-                            egui::Image::new(egui::load::SizedTexture::from_handle(t))
-                                .max_height(360.0),
-                        );
-                    }
-                    // In a conference the server's grid already shows everyone, ourselves included.
-                    if let Some(t) = self
-                        .local_tex
-                        .as_ref()
-                        .filter(|_| self.conference.is_none())
-                    {
-                        ui.label(tr("本机预览"));
-                        ui.add(
-                            egui::Image::new(egui::load::SizedTexture::from_handle(t))
-                                .max_height(120.0),
-                        );
-                    }
-                    ui.horizontal(|ui| {
-                        // Mid-call video upgrade / downgrade (re-INVITE).
-                        if self.video.is_none() {
-                            if ui.button(tr("🎥 切换到视频")).clicked() {
-                                self.send(Command::AddVideo { video: 40002 });
-                            }
-                        } else {
-                            // Turn the local camera off/on (stays in the video call, still receives the peer).
-                            let label = if self.camera_off {
-                                tr("📷 开启摄像头")
-                            } else {
-                                tr("🚫 关闭摄像头")
-                            };
-                            if ui.button(label).clicked() {
-                                self.camera_off = !self.camera_off;
-                                if let Some(v) = &self.video {
-                                    v.set_camera_off(self.camera_off);
-                                }
-                            }
-                            if ui.button(tr("🔈 切回语音")).clicked() {
-                                self.send(Command::DropVideo);
-                            }
-                        }
-                        if ui.button(tr("挂断")).clicked() {
-                            self.hang_up();
-                        }
-                    });
-                    self.conference_panel(ui);
-                } else {
-                    // Audio device pickers (apply to the next call). Empty selection = system default.
-                    let ins = self.in_devices.clone();
-                    let outs = self.out_devices.clone();
-                    if !ins.is_empty() || !outs.is_empty() {
-                        ui.horizontal(|ui| {
-                            egui::ComboBox::from_label(tr("麦克风"))
-                                .selected_text(
-                                    self.audio_in.clone().unwrap_or_else(|| tr("默认").into()),
-                                )
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.audio_in, None, tr("默认"));
-                                    for d in &ins {
-                                        ui.selectable_value(&mut self.audio_in, Some(d.clone()), d);
-                                    }
-                                });
-                            egui::ComboBox::from_label(tr("扬声器"))
-                                .selected_text(
-                                    self.audio_out.clone().unwrap_or_else(|| tr("默认").into()),
-                                )
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.audio_out, None, tr("默认"));
-                                    for d in &outs {
-                                        ui.selectable_value(
-                                            &mut self.audio_out,
-                                            Some(d.clone()),
-                                            d,
-                                        );
-                                    }
-                                });
-                            if ui.button("🔄").on_hover_text(tr("刷新设备列表")).clicked() {
-                                self.in_devices = crate::media::input_names();
-                                self.out_devices = crate::media::output_names();
-                            }
-                        });
-                    }
-                    ui.horizontal(|ui| {
-                        ui.label(tr("拨号"));
-                        ui.text_edit_singleline(&mut self.dial);
-                    });
-                    ui.horizontal(|ui| {
-                        if ui.button(tr("📞 呼叫")).clicked() && !self.dial.is_empty() {
-                            self.call_peer = self.dial.clone();
-                            self.send(Command::Dial {
-                                target: self.dial.clone(),
-                                video: None,
-                            });
-                        }
-                        if ui.button(tr("🎥 视频呼叫")).clicked() && !self.dial.is_empty() {
-                            self.call_peer = self.dial.clone();
-                            self.send(Command::Dial {
-                                target: self.dial.clone(),
-                                video: Some(40002),
-                            });
-                        }
-                    });
-                    if let Some(caps) = self.conf_caps.clone() {
-                        ui.horizontal(|ui| {
-                            ui.label(tr("多方会议"));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.conf_input)
-                                    .hint_text(tr("分机号，用逗号隔开")),
-                            );
-                            if ui.button(tr("👥 语音会议")).clicked() {
-                                self.start_conference(false);
-                            }
-                            if caps.video && ui.button(tr("👥 视频会议")).clicked() {
-                                self.start_conference(true);
-                            }
-                        });
-                        ui.small(tr("只能邀请本服务器的分机，外线号码不能参加。"));
-                        if let Some(id) = self.last_conference.clone() {
-                            if ui.button(format!("{} {id}", tr("回到会议"))).clicked() {
-                                self.call_peer = id.clone();
-                                self.send(Command::Dial {
-                                    target: id,
-                                    video: None,
-                                });
-                            }
-                        }
-                    }
-                }
-
-                ui.separator();
-                ui.label(tr("短信"));
-                ui.horizontal(|ui| {
-                    ui.label(tr("发给"));
-                    ui.text_edit_singleline(&mut self.sms_to);
-                });
-                ui.text_edit_multiline(&mut self.sms_text);
-                if ui.button(tr("发送短信")).clicked() && !self.sms_to.is_empty() {
-                    self.send(Command::Sms {
-                        target: self.sms_to.clone(),
-                        text: self.sms_text.clone(),
-                    });
-                    self.sms_text.clear();
-                }
-
-                // Rich controls — only for extension peers that accept files (spec §1).
-                let rich = self.rich_enabled();
-                if rich {
-                    ui.horizontal_wrapped(|ui| {
-                        for e in EMOJI {
-                            if ui.button(*e).clicked() {
-                                self.sms_text.push_str(e);
-                            }
-                        }
-                    });
-                    if ui.button(tr("📎 发送图片/录音/视频/文件")).clicked() {
-                        self.send_file_dialog();
-                    }
-                    ui.small(tr("文件会上传到服务端并保存，供审计调阅。"));
-                    // Favorited image stickers: click to send, right-click to remove.
-                    let favs: Vec<Fav> = self.favorites.clone();
-                    if !favs.is_empty() {
-                        ui.label(tr("表情（收藏的图片）"));
-                        let mut remove: Option<String> = None;
-                        ui.horizontal_wrapped(|ui| {
-                            for f in &favs {
-                                let tex = self.previews.get(&f.id).cloned();
-                                let resp = match tex {
-                                    Some(t) => ui.add(
-                                        egui::ImageButton::new(egui::Image::new(
-                                            egui::load::SizedTexture::new(
-                                                t.id(),
-                                                egui::vec2(48.0, 48.0),
-                                            ),
-                                        ))
-                                        .frame(true),
-                                    ),
-                                    None => {
-                                        self.request_preview(&f.id);
-                                        ui.button("🖼")
-                                    }
-                                };
-                                if resp.clicked() {
-                                    self.send_sticker(f.id.clone(), f.name.clone());
-                                }
-                                if resp.secondary_clicked() {
-                                    remove = Some(f.id.clone());
-                                }
-                            }
-                        });
-                        if let Some(id) = remove {
-                            self.remove_favorite(&id);
-                        }
-                    }
-                } else if !self.sms_to.is_empty() {
-                    ui.small(tr("对方为外线或服务号码，仅支持文字短信。"));
-                }
-
-                if !self.received.is_empty() {
-                    ui.separator();
-                    ui.label(tr("收到的文件"));
-                    let recv: Vec<(String, FileInfo)> =
-                        self.received.iter().rev().take(8).cloned().collect();
-                    for (from, info) in recv {
-                        let is_image = info.kind == "image";
-                        let tex = if is_image {
-                            let t = self.previews.get(&info.id).cloned();
-                            if t.is_none() {
-                                self.request_preview(&info.id);
-                            }
-                            t
-                        } else {
-                            None
-                        };
-                        ui.horizontal(|ui| {
-                            if let Some(t) = &tex {
-                                ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                                    t.id(),
-                                    egui::vec2(72.0, 72.0),
-                                )));
-                            }
-                            ui.vertical(|ui| {
-                                ui.label(format!("{from}: {} ({})", info.name, info.kind));
-                                ui.horizontal(|ui| {
-                                    if ui.button(tr("下载")).clicked() {
-                                        self.download_file(info.id.clone(), info.name.clone());
-                                    }
-                                    if is_image
-                                        && !self.favorites.iter().any(|f| f.id == info.id)
-                                        && ui.button(tr("收藏为表情")).clicked()
-                                    {
-                                        self.favorite(&info);
-                                    }
-                                });
-                            });
-                        });
-                    }
-                }
-            }
-
-            ui.separator();
-            ui.label(tr("日志"));
-            egui::ScrollArea::vertical()
-                .max_height(180.0)
-                .stick_to_bottom(true)
-                .show(ui, |ui| {
-                    for line in &self.log {
-                        ui.label(line);
-                    }
-                });
-        });
+        if self.messages_dirty {
+            self.messages_dirty = false;
+            records::save_messages(&mut self.messages);
+        }
+        if self
+            .preview_ring
+            .as_ref()
+            .map(|(_, t)| t.elapsed() > Duration::from_secs(4))
+            .unwrap_or(false)
+        {
+            self.preview_ring = None;
+        } else if self.preview_ring.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
+        self.ui(ctx);
 
         // Event-driven wake: poll the worker a few times a second while connected (keeps idle CPU low).
         if self.worker.is_some() {
@@ -1368,101 +1190,6 @@ impl eframe::App for App {
 }
 
 /// Upload the latest RGB frame from a slot into an egui texture (reusing the handle across frames).
-impl App {
-    /// Members with the owner's controls; "加人" for both a conference and a two-party extension call.
-    fn conference_panel(&mut self, ui: &mut egui::Ui) {
-        let own = self.own();
-        if let Some(c) = self.conference.clone() {
-            let host = c.owner == own;
-            ui.group(|ui| {
-                let title = if c.room.is_empty() {
-                    tr("多方会议")
-                } else {
-                    format!("{} {}", tr("会议室"), c.room)
-                };
-                ui.strong(format!(
-                    "{title} · {} {}",
-                    c.count(&["joined", ""]),
-                    tr("人在会议中")
-                ));
-                for m in &c.members {
-                    ui.horizontal(|ui| {
-                        let mut line = m.number.clone();
-                        if m.number == own {
-                            line.push_str(&format!(" · {}", tr("我")));
-                        }
-                        if m.number == c.owner {
-                            line.push_str(&format!(" · {}", tr("主持人")));
-                        }
-                        let st = member_state(&m.state);
-                        if !st.is_empty() {
-                            line.push_str(&format!(" · {st}"));
-                        }
-                        if m.muted {
-                            line.push_str(&format!(" · {}", tr("已静音")));
-                        }
-                        if m.video {
-                            line.push_str(" · 🎥");
-                        }
-                        ui.label(line);
-                        if m.number == own {
-                            return; // own microphone: the local mute, not a server action
-                        }
-                        if host && m.state == "joined" {
-                            let label = if m.muted {
-                                tr("取消静音")
-                            } else {
-                                tr("静音")
-                            };
-                            if ui.small_button(label).clicked() {
-                                self.conference_control(conf::mute_body(&m.number, !m.muted));
-                            }
-                            if ui.small_button(tr("移出会议")).clicked() {
-                                self.conference_control(conf::remove_body(&m.number));
-                            }
-                        }
-                        if !matches!(m.state.as_str(), "joined" | "calling" | "ringing" | "")
-                            && ui.small_button(tr("再次呼叫")).clicked()
-                        {
-                            self.conference_control(conf::invite_body(std::slice::from_ref(
-                                &m.number,
-                            )));
-                        }
-                    });
-                }
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.conf_input)
-                            .hint_text(tr("分机号，用逗号隔开")),
-                    );
-                    if ui.button(tr("加人")).clicked() {
-                        self.add_people();
-                    }
-                    if host && ui.button(tr("结束会议")).clicked() {
-                        self.conference_control(conf::end_body());
-                    }
-                });
-            });
-        } else if self.conf_caps.is_some() && conf::is_extension(&self.call_peer) {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.conf_input)
-                        .hint_text(tr("分机号，用逗号隔开")),
-                );
-                if ui
-                    .button(tr("加人（转为会议）"))
-                    .on_hover_text(tr(
-                        "会先结束当前通话，约 1 秒后重新呼叫对方和新成员进入会议。",
-                    ))
-                    .clicked()
-                {
-                    self.add_people();
-                }
-            });
-        }
-    }
-}
-
 /// The refusal text plus the minimum version, for the status line.
 fn tr_upgrade(u: &Upgrade) -> String {
     let msg = crate::i18n::tr_dyn(&u.message);
@@ -1494,9 +1221,16 @@ fn update_tex(
 pub fn run() {
     crate::i18n::init();
     // The version is the workspace version, which the release workflow sets from its input before building.
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(format!("LineFacet {}", env!("CARGO_PKG_VERSION")))
+        .with_app_id("linefacet")
+        .with_inner_size([1120.0, 740.0])
+        .with_min_inner_size([860.0, 600.0]);
+    if let Some(icon) = crate::theme::window_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(format!("LineFacet {}", env!("CARGO_PKG_VERSION"))),
+        viewport,
         // Windows on ARM: wgpu/D3D12 (see app/Cargo.toml); elsewhere the default OpenGL renderer.
         #[cfg(all(windows, target_arch = "aarch64"))]
         renderer: eframe::Renderer::Wgpu,
@@ -1505,7 +1239,16 @@ pub fn run() {
     let _ = eframe::run_native(
         "LineFacet",
         options,
-        Box::new(|_cc| Ok(Box::new(App::default()))),
+        Box::new(|cc| {
+            let fonts_ok = crate::theme::install_fonts(&cc.egui_ctx);
+            crate::theme::install_style(&cc.egui_ctx);
+            let mut app = App::default();
+            app.fonts_ok = fonts_ok;
+            if !fonts_ok {
+                app.note("No CJK font found / 没有找到中文字体");
+            }
+            Ok(Box::new(app))
+        }),
     );
 }
 
@@ -1539,5 +1282,17 @@ mod tests {
             split_numbers(" 1203, 1204，1205、1206*1207 "),
             ["1203", "1204", "1205", "1206", "1207"]
         );
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    #[test]
+    fn server_file_names_cannot_leave_the_downloads_folder() {
+        assert_eq!(super::safe_name("../../etc/passwd"), "passwd");
+        assert_eq!(super::safe_name("..\\..\\x.exe"), "x.exe");
+        assert_eq!(super::safe_name("a:b?.jpg"), "a_b_.jpg");
+        assert_eq!(super::safe_name(".."), "file");
+        assert_eq!(super::safe_name("照片 1.jpg"), "照片 1.jpg");
     }
 }

@@ -54,7 +54,7 @@ impl FileService {
 }
 
 /// File metadata returned by the service (upload 201 / `/info`) and carried in an incoming file message.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
 pub struct FileInfo {
     pub id: String,
     #[serde(default)]

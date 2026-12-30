@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.stephenjosedai.LineFacet</id>
+  <name>LineFacet</name>
+  <name xml:lang="zh_CN">LineFacet 软电话</name>
+  <name xml:lang="zh_TW">LineFacet 軟電話</name>
+  <summary>SIP softphone with video calls, conferences and SMS</summary>
+  <summary xml:lang="zh_CN">支持视频通话、多方会议和短信的 SIP 软电话</summary>
+  <summary xml:lang="zh_TW">支援視訊通話、多方會議和簡訊的 SIP 軟電話</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <developer id="io.github.stephenjosedai"><name>戴戴的Linux</name></developer>
+  <description>
+    <p>LineFacet registers your SIP extension and works just like the mobile app: voice and H.264 video calls, server-mixed conferences for extensions, SMS with files and stickers, contacts, call history and recording.</p>
+    <p xml:lang="zh_CN">LineFacet 注册你的 SIP 分机，用起来和手机版一样：语音与 H.264 视频通话、分机多方会议、带文件和表情的短信、联系人、通话记录和录音。</p>
+    <p xml:lang="zh_TW">LineFacet 註冊你的 SIP 分機，用起來和手機版一樣：語音與 H.264 視訊通話、分機多方會議、帶檔案和表情的簡訊、聯絡人、通話記錄和錄音。</p>
+  </description>
+  <launchable type="desktop-id">linefacet.desktop</launchable>
+  <url type="homepage">https://github.com/StephenJose-Dai</url>
+  <categories><category>Network</category><category>Telephony</category></categories>
+  <content_rating type="oars-1.1"/>
+</component>

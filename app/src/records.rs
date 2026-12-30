@@ -1,0 +1,376 @@
+//! What the desktop client remembers between runs, like the phone does: the sign-in fields (never the
+//! password), the call log, text conversations and contacts. JSON files in the per-user data directory
+//! (see paths.rs); lists are capped so the files stay small.
+
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+const MAX_CALLS: usize = 500;
+const MAX_MESSAGES: usize = 3000;
+
+fn path(name: &str) -> PathBuf {
+    crate::paths::data_dir().join(name)
+}
+
+fn read(name: &str) -> Value {
+    std::fs::read_to_string(path(name))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// Write via a temporary file and rename, so a crash never leaves half a file.
+fn write(name: &str, v: &Value) {
+    let p = path(name);
+    let tmp = p.with_extension("tmp");
+    if std::fs::write(&tmp, v.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &p);
+    }
+}
+
+fn s(v: &Value, k: &str) -> String {
+    v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+}
+fn b(v: &Value, k: &str) -> bool {
+    v.get(k).and_then(|x| x.as_bool()).unwrap_or(false)
+}
+fn n(v: &Value, k: &str) -> u64 {
+    v.get(k).and_then(|x| x.as_u64()).unwrap_or(0)
+}
+
+pub fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------- account (no password)
+
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Account {
+    pub user: String,
+    pub domain: String,
+    pub server: String,
+    pub local_port: String,
+    pub secure: bool,
+    pub record: bool,
+}
+
+pub fn load_account() -> Option<Account> {
+    let v = read("account.json");
+    v.is_object().then(|| Account {
+        user: s(&v, "user"),
+        domain: s(&v, "domain"),
+        server: s(&v, "server"),
+        local_port: s(&v, "local_port"),
+        secure: b(&v, "secure"),
+        record: b(&v, "record"),
+    })
+}
+
+pub fn save_account(a: &Account) {
+    write(
+        "account.json",
+        &json!({"user": a.user, "domain": a.domain, "server": a.server, "local_port": a.local_port,
+                "secure": a.secure, "record": a.record}),
+    );
+}
+
+// ---------------------------------------------------------------- call log
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallRec {
+    pub peer: String,
+    pub incoming: bool,
+    pub video: bool,
+    pub at: u64,   // unix seconds when it started ringing / was dialled
+    pub secs: u64, // talk time; 0 = not answered
+    pub outcome: String,
+    pub conference: String, // conference id, for "回到会议"
+}
+
+impl CallRec {
+    pub fn missed(&self) -> bool {
+        self.incoming && self.secs == 0
+    }
+}
+
+pub fn load_calls() -> Vec<CallRec> {
+    read("calls.json")
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|v| CallRec {
+                    peer: s(v, "peer"),
+                    incoming: b(v, "incoming"),
+                    video: b(v, "video"),
+                    at: n(v, "at"),
+                    secs: n(v, "secs"),
+                    outcome: s(v, "outcome"),
+                    conference: s(v, "conference"),
+                })
+                .filter(|c| !c.peer.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn save_calls(c: &mut Vec<CallRec>) {
+    if c.len() > MAX_CALLS {
+        let drop = c.len() - MAX_CALLS;
+        c.drain(..drop);
+    }
+    let arr: Vec<Value> = c
+        .iter()
+        .map(|r| json!({"peer": r.peer, "incoming": r.incoming, "video": r.video, "at": r.at, "secs": r.secs,
+                        "outcome": r.outcome, "conference": r.conference}))
+        .collect();
+    write("calls.json", &Value::Array(arr));
+}
+
+// ---------------------------------------------------------------- messages
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Msg {
+    pub peer: String,
+    pub me: bool,
+    pub at: u64,
+    pub text: String,
+    /// A file message: (id, name, kind, size). The id is the server's file id.
+    pub file: Option<(String, String, String, u64)>,
+    pub read: bool,
+}
+
+pub fn load_messages() -> Vec<Msg> {
+    read("messages.json")
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|v| Msg {
+                    peer: s(v, "peer"),
+                    me: b(v, "me"),
+                    at: n(v, "at"),
+                    text: s(v, "text"),
+                    file: v
+                        .get("file")
+                        .filter(|f| f.is_object())
+                        .map(|f| (s(f, "id"), s(f, "name"), s(f, "kind"), n(f, "size"))),
+                    read: v.get("read").and_then(|x| x.as_bool()).unwrap_or(true),
+                })
+                .filter(|m| !m.peer.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn save_messages(m: &mut Vec<Msg>) {
+    if m.len() > MAX_MESSAGES {
+        let drop = m.len() - MAX_MESSAGES;
+        m.drain(..drop);
+    }
+    let arr: Vec<Value> = m
+        .iter()
+        .map(|x| {
+            let file = x
+                .file
+                .as_ref()
+                .map(|(id, name, kind, size)| json!({"id": id, "name": name, "kind": kind, "size": size}))
+                .unwrap_or(Value::Null);
+            json!({"peer": x.peer, "me": x.me, "at": x.at, "text": x.text, "file": file, "read": x.read})
+        })
+        .collect();
+    write("messages.json", &Value::Array(arr));
+}
+
+// ---------------------------------------------------------------- contacts
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Contact {
+    pub name: String,
+    pub numbers: Vec<String>,
+    pub company: String,
+    pub note: String,
+}
+
+pub fn load_contacts() -> Vec<Contact> {
+    read("contacts.json")
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|v| Contact {
+                    name: s(v, "name"),
+                    numbers: v
+                        .get("numbers")
+                        .and_then(|x| x.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|n| n.as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    company: s(v, "company"),
+                    note: s(v, "note"),
+                })
+                .filter(|c| !c.name.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn save_contacts(c: &[Contact]) {
+    let arr: Vec<Value> = c
+        .iter()
+        .map(
+            |x| json!({"name": x.name, "numbers": x.numbers, "company": x.company, "note": x.note}),
+        )
+        .collect();
+    write("contacts.json", &Value::Array(arr));
+}
+
+/// "12:05" today, "昨天 12:05", "12/28 12:05" this year, "2025/12/28" otherwise (local time).
+pub fn when(at: u64, now: u64, yesterday: &str) -> String {
+    let off = local_offset();
+    let day = |t: u64| (t as i64 + off).div_euclid(86_400);
+    let (d, today) = (day(at), day(now));
+    let secs = (at as i64 + off).rem_euclid(86_400);
+    let hm = format!("{:02}:{:02}", secs / 3600, secs % 3600 / 60);
+    let (y, m, dd) = civil(d);
+    let (ty, _, _) = civil(today);
+    if d == today {
+        hm
+    } else if d == today - 1 {
+        format!("{yesterday} {hm}")
+    } else if y == ty {
+        format!("{m}/{dd} {hm}")
+    } else {
+        format!("{y}/{m}/{dd}")
+    }
+}
+
+/// Days since 1970-01-01 → (year, month, day), proleptic Gregorian.
+fn civil(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// Local UTC offset in seconds. Windows/Linux without a time crate: LINEFACET_TZ_OFFSET or the TZ-derived
+/// offset from `date +%z` on Unix; China Standard Time (+8) as the fallback the users mostly live in.
+fn local_offset() -> i64 {
+    static OFF: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| {
+        if let Some(v) = std::env::var("LINEFACET_TZ_OFFSET")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+        {
+            return v;
+        }
+        #[cfg(unix)]
+        if let Ok(o) = std::process::Command::new("date").arg("+%z").output() {
+            let t = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if t.len() == 5 {
+                let sign = if t.starts_with('-') { -1 } else { 1 };
+                if let (Ok(h), Ok(m)) = (t[1..3].parse::<i64>(), t[3..5].parse::<i64>()) {
+                    return sign * (h * 3600 + m * 60);
+                }
+            }
+        }
+        #[cfg(windows)]
+        if let Some(o) = windows_offset() {
+            return o;
+        }
+        8 * 3600
+    })
+}
+
+/// Windows: `tzutil /g` names the zone but not the bias; PowerShell gives the current offset in minutes.
+#[cfg(windows)]
+fn windows_offset() -> Option<i64> {
+    use std::os::windows::process::CommandExt;
+    const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW: no console flash from the GUI app
+    let o = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "[int][TimeZoneInfo]::Local.GetUtcOffset([DateTime]::Now).TotalMinutes",
+        ])
+        .creation_flags(NO_WINDOW)
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&o.stdout)
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .map(|m| m * 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates() {
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(20_819), (2027, 1, 1));
+        std::env::set_var("LINEFACET_TZ_OFFSET", "28800");
+        let now = 1_798_646_400; // 2026-12-31 00:00 +08:00
+        assert_eq!(
+            when(now + 3600 * 9 + 60 * 5, now + 3600 * 10, "昨天"),
+            "09:05"
+        );
+        assert_eq!(when(now - 3600, now + 3600 * 10, "昨天"), "昨天 23:00");
+        assert_eq!(when(now - 86_400 * 3, now, "昨天"), "12/28 00:00");
+        assert_eq!(when(now - 86_400 * 400, now, "昨天"), "2025/11/26");
+    }
+
+    #[test]
+    fn round_trip() {
+        let t = std::env::temp_dir().join(format!("lf-rec-{}", std::process::id()));
+        std::env::set_var("XDG_DATA_HOME", &t);
+        std::env::set_var("APPDATA", &t);
+        let mut calls = vec![CallRec {
+            peer: "1202".into(),
+            incoming: true,
+            video: false,
+            at: 5,
+            secs: 0,
+            outcome: "x".into(),
+            conference: String::new(),
+        }];
+        save_calls(&mut calls);
+        assert_eq!(load_calls(), calls);
+        assert!(calls[0].missed());
+        let mut msgs = vec![Msg {
+            peer: "1202".into(),
+            me: false,
+            at: 1,
+            text: "hi".into(),
+            file: Some(("f1".into(), "a.jpg".into(), "image".into(), 9)),
+            read: false,
+        }];
+        save_messages(&mut msgs);
+        assert_eq!(load_messages(), msgs);
+        let c = vec![Contact {
+            name: "张三".into(),
+            numbers: vec!["1202".into()],
+            ..Default::default()
+        }];
+        save_contacts(&c);
+        assert_eq!(load_contacts(), c);
+        let a = Account {
+            user: "1201".into(),
+            server: "h:5060".into(),
+            ..Default::default()
+        };
+        save_account(&a);
+        assert_eq!(load_account(), Some(a));
+        let _ = std::fs::remove_dir_all(&t);
+    }
+}

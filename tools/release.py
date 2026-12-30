@@ -69,11 +69,12 @@ def cmd_notes(a):
         fail("更新内容不能为空")
     lines = [f"## LineFacet Desktop {a.version}", "", body, "", "### 下载", "",
              "| 系统 | x64 | x86 (32 位) | ARM64 |", "|---|---|---|---|",
-             "| Windows | `windows-x64.zip` | `windows-x86.zip` | `windows-arm64.zip` |",
-             "| Linux 便携版 | `linux-x64.tar.gz` | `linux-x86.tar.gz` | `linux-arm64.tar.gz` |",
-             "| Debian/Ubuntu/Deepin/UOS/麒麟 | `amd64.deb` | — | `arm64.deb` |",
-             "| RHEL/openEuler/麒麟 | `x86_64.rpm` | — | `aarch64.rpm` |",
-             "| 通用 Linux | `x86_64.AppImage` | — | `aarch64.AppImage` |",
+             "| Windows 10/11 安装包 | `windows-x64-setup.exe` | `windows-x86-setup.exe` | `windows-arm64-setup.exe` |",
+             "| Debian/Ubuntu/Deepin/UOS/麒麟 | `amd64.deb` | `i386.deb` | `arm64.deb` |",
+             "| RHEL/Fedora/openEuler/麒麟 | `x86_64.rpm` | `i686.rpm` | `aarch64.rpm` |",
+             "",
+             "Windows：双击安装包，按向导安装（可选只为自己安装，无需管理员）；之后在开始菜单打开。",
+             "Linux：`sudo apt install ./文件名.deb` 或 `sudo dnf install ./文件名.rpm`，装好后在应用菜单里打开。",
              "", "下载后可用 `SHA256SUMS.txt` 校验文件完整性。"]
     with open(a.out, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines) + "\n")

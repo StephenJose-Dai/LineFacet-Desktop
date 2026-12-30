@@ -1,3 +1,7 @@
+#![cfg_attr(
+    all(windows, feature = "gui", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 //! LineFacet desktop softphone.
 //!
 //! Default build is **headless**: it registers and gives a tiny command REPL, so the SIP/RTP/SRTP core
@@ -15,6 +19,12 @@ mod i18n;
 mod media;
 #[cfg(feature = "gui")]
 mod mediaprep;
+#[cfg(feature = "gui")]
+mod paths;
+#[cfg(feature = "gui")]
+mod records;
+#[cfg(feature = "gui")]
+mod theme;
 mod udp;
 #[cfg(feature = "gui")]
 mod video;

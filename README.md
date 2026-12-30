@@ -32,6 +32,7 @@ LineFacet 的桌面软电话（Windows / Linux，x64 / x86 / ARM64），用 **Ru
 - ✅ **视频通话中关闭/开启摄像头**:“🚫 关闭摄像头”停止本机摄像头(nokhwa `stop_stream`,摄像头灯灭、不再发送画面),仍能看到对方;再点“📷 开启摄像头”恢复(自动补关键帧)。与“切回语音”不同——关摄像头仍在视频通话里。
 - ✅ **多方会议（服务端 V26.12.300600+，只限分机）**：服务端混音、拼宫格，客户端仍只有一路通话。拨号区输入多个分机发起语音/视频会议（INVITE 到 `1202*1203`，带 `X-LineFacet-Conference: 1`）；通话中加人（两人分机通话会先 BYE，约 1 秒后呼叫“对方*新成员”）；成员列表 MESSAGE 回 200 后显示，不进短信；主持人静音/移出/结束会议；掉线后「回到会议」。外线号码不能参加。
 - ✅ **客户端最低版本（服务端 V26.12.292000+）**：每次 REGISTER 带 `X-Device-Info: os=…; app=<版本>`；`403` + `X-LineFacet-Upgrade` 时显示更新提示并停止自动重新注册。
+- ✅ **界面与手机版一致**（0.8.0）：同样的蓝紫渐变顶栏、圆角卡片、气泡导航（拨号 / 通话 / 短信 / 联系人 / 设置 / 更多），图标取自手机版；拨号键盘、通话记录、短信会话与聊天气泡、联系人、全屏通话界面（来电 / 呼叫中 / 通话中 / 会议成员）。自动加载系统中文字体（微软雅黑 / Noto CJK / 文泉驿 / 苹方），Windows 不再弹黑色控制台窗口。通话记录、短信、联系人、账号（不含密码）保存在用户数据目录（Windows `%APPDATA%\LineFacet`，Linux `~/.local/share/linefacet`），下载到「下载/LineFacet」。来电响铃。
 - 🚧 后续打磨(需专门组件,暂未做):**回声消除**(需 WebRTC/Speex 等原生 DSP 库,会破坏纯 Rust 跨平台编译)、**视频码率自适应**(需 RTCP RR 丢包反馈 + 运行时改码率)。
 
 > 无头模式(可直接连你的服务端联调信令)：
@@ -43,7 +44,7 @@ LineFacet 的桌面软电话（Windows / Linux，x64 / x86 / ARM64），用 **Ru
 ## 为什么这样选型
 
 - **Rust**：无 GC、所有权模型避免悬垂与多数泄漏；引擎只用**有界缓冲**（抖动缓冲、队列都设上限），长时间通话不会内存暴涨。
-- **eframe/egui**：纯 Rust、单可执行文件（适合 AppImage），默认按需重绘，空闲不占 CPU；不内置浏览器内核，体积和内存都比 Electron 小。
+- **eframe/egui**：纯 Rust、单可执行文件，默认按需重绘，空闲不占 CPU；不内置浏览器内核，体积和内存都比 Electron 小。
 - **openh264**：Cisco 的 Constrained Baseline 实现，正好对上服务端要求的 `42e01f`。
 
 ## 构建
@@ -63,18 +64,21 @@ Linux 需要 GUI/音频/摄像头系统库（见 `.github/workflows/build.yml` �
 - **更新内容**：换行输入 `\n`，显示在 Release 说明里。
 - **操作**：`编译并发布`（创建 Release，标签就是版本号）或 `仅编译`（产物作为工作流附件保留 3 天）。
 
+只发布**安装包**，没有免安装的便携版：
+
 | 平台 | x64 | x86（32 位） | ARM64 |
 |---|---|---|---|
-| Windows | `windows-x64.zip` | `windows-x86.zip` | `windows-arm64.zip` |
-| Linux 便携版 | `linux-x64.tar.gz` | `linux-x86.tar.gz` | `linux-arm64.tar.gz` |
-| Debian/Ubuntu/Deepin/UOS/麒麟 | `amd64.deb` | — | `arm64.deb` |
-| RHEL/openEuler/麒麟 | `x86_64.rpm` | — | `aarch64.rpm` |
-| 通用 Linux | `x86_64.AppImage` | — | `aarch64.AppImage` |
+| Windows 10/11 安装向导 | `windows-x64-setup.exe` | `windows-x86-setup.exe` | `windows-arm64-setup.exe` |
+| Debian/Ubuntu/Deepin/UOS/麒麟 | `amd64.deb` | `i386.deb` | `arm64.deb` |
+| RHEL/Fedora/openEuler/麒麟 | `x86_64.rpm` | `i686.rpm` | `aarch64.rpm` |
 
+- **Windows 安装向导**（Inno Setup，`packaging/windows/linefacet.iss`）：和应用同一套蓝紫配色的欢迎图与角标，简体 / 繁體 / English 按系统语言自动选择；可选「只为我安装」（无需管理员）或「为所有用户安装」；开始菜单与可选的桌面快捷方式、可选的防火墙放行；装完可直接打开；首次启动用安装时选的语言；卸载时询问是否一并删除设置与记录（默认保留）；升级覆盖安装即可。程序图标和版本号写进 exe（`app/build.rs`）。
+- **Linux 安装包**：装到 `/usr/bin/linefacet`，带应用菜单项（中英文名称）、16–512 px 图标和 AppStream 信息（软件中心可显示）；推荐安装中文字体包，避免中文显示成方块。
+- 安装包的图片由 `tools/gen_installer_art.py` 从应用图标生成。
 - **ARM64 在 GitHub 的原生 ARM 机器上编译**（`ubuntu-22.04-arm`、`windows-11-arm`），不靠交叉编译。
 - Windows ARM 用 wgpu（Direct3D 12）绘制界面：很多 ARM 电脑默认只有 OpenGL 1.1，用 OpenGL 会打不开窗口。
 - 32 位 Linux 在 x64 机器上编译，只安装 i386 版开发库并让 pkg-config 指向它们；openh264 用纯 C 版本（它的 32 位汇编无法链接进 PIE 程序），视频编码会比 x64 稍慢。
-- **AppImage** 打包了依赖库，可在主流发行版及**银河麒麟 / 统信 UOS / Deepin** 上直接运行；为兼容较老 glibc，Linux 在 22.04 上构建。
+- 为兼容较老 glibc（**银河麒麟 / 统信 UOS / Deepin**），Linux 在 22.04 上构建。
 - 每次发布附 **`SHA256SUMS.txt`**，校验：`sha256sum -c SHA256SUMS.txt`。
 
 ## 许可

@@ -39,6 +39,7 @@ pub fn output_names() -> Vec<String> {
 
 pub struct AudioCall {
     stop: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>, // send silence instead of the microphone (RTP keeps flowing for NAT)
     // cpal streams are not Send on every platform, so they are owned here on the GUI thread and
     // dropped (which stops them) when the call ends.
     _streams: Vec<cpal::Stream>,
@@ -69,6 +70,7 @@ impl AudioCall {
         sock.connect(remote)?;
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
         let stop = Arc::new(AtomicBool::new(false));
+        let muted = Arc::new(AtomicBool::new(false));
 
         // Shared playback queue (8 kHz samples), fed by the receiver, drained by the output stream.
         let playback: Arc<Mutex<std::collections::VecDeque<i16>>> =
@@ -144,11 +146,15 @@ impl AudioCall {
             let mut rec = record_dir
                 .as_ref()
                 .and_then(|d| hound::WavWriter::create(format!("{d}/send.wav"), wav_spec).ok());
+            let muted = muted.clone();
             thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     let frame: Vec<i16> = {
                         let mut q = capture.lock().unwrap();
-                        if q.len() >= FRAME {
+                        if muted.load(Ordering::Relaxed) {
+                            q.clear(); // drop what the mic captured meanwhile
+                            vec![0i16; FRAME]
+                        } else if q.len() >= FRAME {
                             (0..FRAME).map(|_| q.pop_front().unwrap()).collect()
                         } else {
                             vec![0i16; FRAME] // comfort silence keeps RTP/NAT alive
@@ -224,12 +230,18 @@ impl AudioCall {
 
         Ok(AudioCall {
             stop,
+            muted,
             _streams: streams,
         })
     }
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Microphone off/on for this call; the peer hears silence while muted.
+    pub fn set_muted(&self, on: bool) {
+        self.muted.store(on, Ordering::Relaxed);
     }
 }
 
@@ -351,5 +363,72 @@ where
             None,
         ),
         _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
+    }
+}
+
+/// Incoming-call ring: a soft two-note chime (A5 then C#6, bell-like decay) every 3 seconds, made on the fly
+/// at the device rate. Dropping the Ringer stops it.
+pub struct Ringer {
+    _stream: cpal::Stream,
+}
+
+impl Ringer {
+    pub fn start(output_name: Option<&str>) -> Option<Ringer> {
+        let host = cpal::default_host();
+        let dev = output_name
+            .and_then(|n| {
+                host.output_devices()
+                    .ok()?
+                    .find(|d| d.name().map(|dn| dn == n).unwrap_or(false))
+            })
+            .or_else(|| host.default_output_device())?;
+        let cfg = dev.default_output_config().ok()?;
+        let rate = cfg.sample_rate().0 as f32;
+        let ch = (cfg.channels() as usize).max(1);
+        let mut n: u64 = 0;
+        let stream = build_output(&dev, &cfg, move |len| {
+            let mut out = vec![0f32; len];
+            for f in 0..len / ch {
+                let v = chime((n as f32 / rate) % 3.0);
+                n += 1;
+                for c in 0..ch {
+                    out[f * ch + c] = v;
+                }
+            }
+            out
+        })
+        .ok()?;
+        stream.play().ok()?;
+        Some(Ringer { _stream: stream })
+    }
+}
+
+/// One ring period (0–3 s): two bell notes with a fundamental and a soft octave, exponential decay.
+fn chime(t: f32) -> f32 {
+    let note = |t: f32, f: f32| {
+        if t < 0.0 || t > 1.2 {
+            return 0.0;
+        }
+        let env = (-t * 4.5).exp() * (t * 200.0).min(1.0); // 5 ms attack, bell decay
+        let w = std::f32::consts::TAU;
+        env * ((w * f * t).sin() * 0.7
+            + (w * 2.0 * f * t).sin() * 0.2
+            + (w * 3.0 * f * t).sin() * 0.1)
+    };
+    0.22 * (note(t, 880.0) + note(t - 0.38, 1108.73))
+}
+
+#[cfg(test)]
+mod ring_tests {
+    #[test]
+    fn chime_is_bounded_and_silent_between_rings() {
+        let mut peak = 0f32;
+        for i in 0..48_000 * 3 {
+            let v = super::chime(i as f32 / 48_000.0);
+            assert!(v.abs() <= 0.45);
+            peak = peak.max(v.abs());
+        }
+        assert!(peak > 0.1, "audible");
+        assert!(super::chime(2.5).abs() < 1e-3, "quiet before the next ring");
     }
 }

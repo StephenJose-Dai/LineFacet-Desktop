@@ -109,7 +109,7 @@ pub fn tr_dyn(s: &str) -> String {
     for (k, v) in table.iter() {
         if k.chars().count() >= 2
             && s.starts_with(k.as_str())
-            && best.map_or(true, |(b, _)| k.len() > b.len())
+            && best.is_none_or(|(b, _)| k.len() > b.len())
         {
             best = Some((k, v));
         }
@@ -163,7 +163,7 @@ fn from_system() -> u8 {
 
 // ---- persisted preference ----
 fn pref_path() -> std::path::PathBuf {
-    std::path::PathBuf::from("settings").join("lang")
+    crate::paths::sub("settings").join("lang")
 }
 
 /// The stored preference code, or "auto" if none saved yet.
@@ -176,7 +176,6 @@ pub fn load_pref() -> String {
 }
 
 pub fn save_pref(pref: &str) {
-    let _ = std::fs::create_dir_all("settings");
     let _ = std::fs::write(pref_path(), pref);
 }
 

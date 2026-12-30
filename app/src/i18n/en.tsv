@@ -8,7 +8,141 @@
 跟随系统	Follow system
 简体中文	
 繁體中文	
-上传响应无法解析	Can’t parse the upload response
+拨号	Dialer
+通话	Calls
+短信	Messages
+联系人	Contacts
+设置	Settings
+更多	More
+多方会议	Conference
+没有连接到服务器	Not connected to the server
+需要更新	Update required
+已注册	Registered
+注册中	Registering
+未注册	Not registered
+当前版本：	This version: 
+账号和密码已保留，更新后重新打开即可登录。	Your account and password are kept; open the app again after updating to sign in.
+去更新	Update
+重试	Retry
+正在注册…	Registering…
+返回登录	Back to sign-in
+登录 SIP 账户后即可使用	Sign in to your SIP account to start
+分机号	Extension
+例如 1001	e.g. 1001
+密码	Password
+服务器 host:port	Server host:port
+例如 192.168.1.100:5060	e.g. 192.168.1.100:5060
+认证域	Realm
+本地端口	Local port
+音视频使用 SRTP 加密	Encrypt audio/video with SRTP
+自动录制每次通话	Auto-record every call
+连接并注册	Connect and register
+输入号码	Enter number
+视频	Video
+呼叫	Call
+删除	Delete
+删除一位，右键清空	Delete one digit; right-click to clear
+右键 0 输入 +，回车直接呼叫	Right-click 0 for +, Enter to call
+只能邀请本服务器的分机，外线号码不能参加。	Only this server's extensions can join; outside numbers can't.
+分机号，用逗号隔开	Extensions, separated by commas
+语音会议	Voice conference
+视频会议	Video conference
+回到会议	Back to the meeting
+会议最多 	Conferences allow at most 
+ 人（含自己）	 people (including you)
+最近通话	Recent calls
+还没有通话记录	No calls yet
+呼入	Incoming
+呼出	Outgoing
+昨天	Yesterday
+未接	Missed
+未接通	Not connected
+回拨	Call back
+视频通话	Video call
+发短信	Send message
+通话记录	Call history
+清空	Clear
+＋ 新短信	＋ New message
+还没有短信	No messages yet
+新短信	New message
+发给	To
+号码或分机	Number or extension
+选择一个会话，或点“＋ 新短信”	Pick a conversation, or click “＋ New message”
+表情	Emoji
+发送图片、录音、视频等文件	Send images, recordings, videos and other files
+收藏的表情（右键移除）	Saved stickers (right-click to remove)
+[表情]	[Sticker]
+对方为外线或服务号码，仅支持文字短信。	The other party is an outside or service number; text only.
+输入短信，Ctrl+Enter 发送	Type a message, Ctrl+Enter to send
+发送	Send
+下载	Download
+收藏为表情	Save as sticker
+＋ 新建	＋ New
+搜索姓名或号码	Search name or number
+还没有联系人，请新建	No contacts yet—add one
+选择联系人，或点“＋ 新建”	Pick a contact, or click “＋ New”
+编辑	Edit
+编辑联系人	Edit contact
+新建联系人	New contact
+姓名	Name
+号码	Numbers
+手机号码或分机	Mobile number or extension
+移除这个号码	Remove this number
+＋ 添加号码	＋ Add number
+公司	Company
+备注	Note
+保存	Save
+取消	Cancel
+账号	Account
+分机	Extension
+退出登录	Sign out
+音视频使用 SRTP 加密（重新登录后生效）	Encrypt audio/video with SRTP (after signing in again)
+录音保存在：	Recordings are saved in: 
+打开录音文件夹	Open recordings folder
+声音设备	Sound devices
+麦克风	Microphone
+默认	Default
+扬声器	Speaker
+刷新设备列表	Refresh device list
+试听铃声	Play ringtone
+更改在下一次通话时生效。	Changes apply from the next call.
+语言 / Language	语言 / Language
+关于 LineFacet	About LineFacet
+版本 	Version 
+本软件由戴戴的Linux强力驱动	Powered by Daidai's Linux
+打开下载文件夹	Open downloads folder
+打开数据文件夹	Open data folder
+没有找到中文字体，中文可能显示为方块。请安装 Noto Sans CJK 或文泉驿字体。	No Chinese font found, so Chinese may show as boxes. Install Noto Sans CJK or WenQuanYi.
+运行日志	Log
+复制	Copy
+已复制	Copied
+会议室	Meeting room
+邀请您参加会议	invites you to a conference
+视频来电	Incoming video call
+来电	Incoming call
+人在会议中	in the meeting
+已静音	Muted
+正在呼叫…	Calling…
+邀请	Invite
+转为会议	Make it a conference
+会先结束当前通话，约 1 秒后重新呼叫对方和新成员进入会议。	The current call ends first; about a second later the other party and the new people are called into the conference.
+拒接	Decline
+视频接听	Answer with video
+接听	Answer
+取消静音	Unmute
+静音	Mute
+开启摄像头	Camera on
+关闭摄像头	Camera off
+切回语音	Back to voice
+加人	Add people
+结束会议	End conference
+挂断	Hang up
+会议成员	Members
+我	me
+主持人	host
+移出	Remove
+再次呼叫	Call again
+上传响应无法解析	Can't parse the upload response
 设置环境变量后再运行：\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\n命令：dial <分机> | video <分机> | conf <分机,分机> | sms <分机> <内容> | answer | vanswer | hangup | quit	Set the environment variables, then run:\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\nCommands: dial <ext> | video <ext> | conf <ext,ext> | sms <ext> <text> | answer | vanswer | hangup | quit
 已发送注册请求。输入命令（dial/video/conf/sms/answer/vanswer/hangup/quit）：	Registration request sent. Enter a command (dial/video/conf/sms/answer/vanswer/hangup/quit):
 未知命令	Unknown command
@@ -23,20 +157,16 @@
 拒绝	Declined
 无人接听	No answer
 不在线	Offline
-无法加入	Couldn’t join
-回到会议	Back to the meeting
+无法加入	Couldn't join
 服务器地址无效	Invalid server address
-正在注册…	Registering…
 已发送注册请求	Registration request sent
-无法建立 UDP：	Can’t set up UDP: 
+无法建立 UDP：	Can't set up UDP: 
 通话结束：	Call ended: 
-会议最多 	Conferences allow at most 
- 人（含自己）	 people (including you)
 会议人数已满	The conference is full
 正在邀请…	Inviting…
-外线通话不能转为会议	Calls with outside numbers can’t become a conference
+外线通话不能转为会议	Calls with outside numbers can't become a conference
 已转为会议	Turned into a conference
-读取文件失败：	Couldn’t read file: 
+读取文件失败：	Couldn't read file: 
 已发送文件 	Sent file 
  给 	 to 
 上传失败：	Upload failed: 
@@ -44,87 +174,25 @@
 保存失败：	Save failed: 
 下载失败：	Download failed: 
 已收藏表情 	Saved sticker 
-收藏下载失败：	Couldn’t download for favorite: 
+收藏下载失败：	Couldn't download for favorite: 
 该表情已失效	This sticker is no longer available
-表情发送失败：	Couldn’t send sticker: 
+表情发送失败：	Couldn't send sticker: 
 已发送表情给 	Sent sticker to 
-已注册	Registered
 注册成功	Registered successfully
 文件短信已开启	File messaging enabled
-服务端未开启文件短信	The server hasn’t enabled file messaging
+服务端未开启文件短信	The server hasn't enabled file messaging
 注册失败 	Registration failed 
 对方振铃…	Ringing…
 对方振铃	Ringing
 已接通 · 音频 	Connected · audio 
 (加密)	(encrypted)
  · 视频 	 · video 
-音频启动失败：	Couldn’t start audio: 
-视频启动失败：	Couldn’t start video: 
+音频启动失败：	Couldn't start audio: 
+视频启动失败：	Couldn't start video: 
 来电：	Incoming: 
 （视频）	 (video)
 短信 	SMS 
 收到文件 	File from 
 字节	bytes
-LineFacet 桌面软电话	LineFacet Desktop Softphone
 最低版本：	Minimum version: 
-当前版本：	This version: 
-账号和密码已保留，更新后重新打开即可登录。	Your account and password are kept; open the app again after updating to sign in.
-去更新	Update
-重试	Retry
-返回登录	Back to sign-in
-分机号	Extension
-密码	Password
-认证域	Realm
-服务器 host:port	Server host:port
-本地端口	Local port
-加密 (SRTP)	Encryption (SRTP)
-音视频使用 SRTP	Use SRTP for audio/video
-录音	Recording
-通话录音到 recordings/	Record calls to recordings/
-连接并注册	Connect and register
-邀请您参加会议	invites you to a conference
-接听	Answer
-视频接听	Answer with video
-拒接	Decline
-本机预览	Self preview
-🎥 切换到视频	🎥 Switch to video
-📷 开启摄像头	📷 Turn on camera
-🚫 关闭摄像头	🚫 Turn off camera
-🔈 切回语音	🔈 Switch to voice
-挂断	Hang up
-麦克风	Microphone
-默认	Default
-扬声器	Speaker
-刷新设备列表	Refresh device list
-拨号	Dialer
-📞 呼叫	📞 Call
-🎥 视频呼叫	🎥 Video call
-多方会议	Conference
-分机号，用逗号隔开	Extensions, separated by commas
-👥 语音会议	👥 Voice conference
-👥 视频会议	👥 Video conference
-只能邀请本服务器的分机，外线号码不能参加。	Only this server’s extensions can join; outside numbers can’t.
-短信	Messages
-发给	To
-发送短信	Send message
-📎 发送图片/录音/视频/文件	📎 Send image / audio / video / file
-文件会上传到服务端并保存，供审计调阅。	Files are uploaded to the server and stored for audit.
-表情（收藏的图片）	Stickers (favorited images)
-对方为外线或服务号码，仅支持文字短信。	The other party is an outside or service number; text only.
-收到的文件	Received files
-下载	Download
-收藏为表情	Save as sticker
-日志	Log
-会议室	Meeting room
-人在会议中	in the meeting
-我	me
-主持人	host
-已静音	Muted
-取消静音	Unmute
-静音	Mute
-移出会议	Remove from conference
-再次呼叫	Call again
-加人	Add people
-结束会议	End conference
-加人（转为会议）	Add people (make it a conference)
-会先结束当前通话，约 1 秒后重新呼叫对方和新成员进入会议。	The current call ends first; about a second later the other party and the new people are called into the conference.
+No CJK font found / 没有找到中文字体	No CJK font found / 没有找到中文字体
