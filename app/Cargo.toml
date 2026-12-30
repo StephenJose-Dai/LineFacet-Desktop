@@ -30,6 +30,10 @@ ureq = { version = "2", optional = true }
 rfd = { version = "0.14", optional = true }
 serde_json = { version = "1", optional = true }
 
+# Windows on ARM: many devices only ship OpenGL 1.1 by default, so draw with wgpu (Direct3D 12) there.
+[target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]
+eframe = { version = "0.29", optional = true, features = ["wgpu"] }
+
 # --- Debian/Ubuntu/Deepin/UOS/Kylin (.deb) ---
 [package.metadata.deb]
 maintainer = "戴戴的Linux (StephenJose-Dai)"

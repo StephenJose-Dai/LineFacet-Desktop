@@ -3,6 +3,7 @@
 //! owns the UDP socket, timers, audio and video. Keeping this layer pure makes the whole call flow —
 //! REGISTER with Digest, INVITE/200/ACK, re-auth on 401/407, BYE and MESSAGE — unit-testable.
 
+use crate::conference::{self, Caps, Info, Upgrade};
 use crate::messaging::{self, FileInfo, FileService, FILE_CONTENT_TYPE};
 use crate::sdp;
 use crate::sip::{branch, token, Challenge, Message};
@@ -57,6 +58,16 @@ pub enum Action {
         info: FileInfo,
         message: String, // server message id, for de-duplication
     },
+    /// REGISTER refused: this version is below the server's minimum. Stop re-registering.
+    UpgradeRequired(Upgrade),
+    /// INVITE refused with `403 Register First`: register again now (it brings the update prompt if needed).
+    RegisterAgain,
+    /// The current or ringing call is a server-mixed conference.
+    Conference(Info),
+    /// Member-list MESSAGE body (JSON, already answered 200). Never an SMS.
+    ConferenceRoster(String),
+    /// A conference control MESSAGE was refused (text for the user).
+    ConferenceRefused(String),
 }
 
 // local_audio/local_video/incoming are read by the media layer (socket binding, direction) as it is wired.
@@ -70,6 +81,8 @@ struct Dialog {
     local_audio: u16,
     local_video: Option<u16>,
     incoming: bool,
+    peer_uri: String, // the other side's URI for To/From (the Contact may be a conference id)
+    conference: bool, // conference INVITE (we asked for the member list)
 }
 
 pub struct Engine {
@@ -86,7 +99,10 @@ pub struct Engine {
     audio_key: Option<[u8; 30]>,     // our SRTP key for the current call's audio (secure accounts)
     video_key: Option<[u8; 30]>,
     file_service: Option<FileService>, // from the REGISTER 200 OK X-LineFacet-Files header
-    accept_video_port: Option<u16>,    // local video port to accept a peer's mid-call add-video on (None = decline)
+    accept_video_port: Option<u16>, // local video port to accept a peer's mid-call add-video on (None = decline)
+    device_info: String, // X-Device-Info on every REGISTER (os=…; app=… for the minimum-version check)
+    conference_caps: Option<Caps>, // from the REGISTER 200 OK X-LineFacet-Conference header
+    control_call_id: Option<String>, // the conference control MESSAGE awaiting its answer
 }
 
 impl Engine {
@@ -105,7 +121,37 @@ impl Engine {
             video_key: None,
             file_service: None,
             accept_video_port: None,
+            device_info: String::new(),
+            conference_caps: None,
+            control_call_id: None,
         }
+    }
+
+    /// `X-Device-Info` for REGISTER, e.g. `os=Linux; app=0.6.0`. No semicolons inside values, ≤128 chars each.
+    pub fn set_device_info(&mut self, info: &str) {
+        self.device_info = info.chars().filter(|c| !c.is_control()).take(400).collect();
+    }
+
+    /// Conferences offered by the server (None = hide the conference buttons).
+    pub fn conference_caps(&self) -> Option<Caps> {
+        self.conference_caps.clone()
+    }
+
+    /// Conference control (invite/mute/remove/end) as a MESSAGE to `sip:<id>@domain`, Digest-authenticated
+    /// like SMS. None when the id is not valid.
+    pub fn conference_control(&mut self, id: &str, body: &str) -> Option<Vec<u8>> {
+        if !conference::valid_id(id) {
+            return None;
+        }
+        let uri = format!("sip:{}@{}", id, self.acct.domain);
+        let call_id = token(12);
+        let mut m = self.base("MESSAGE", &uri, &call_id, &token(6), &format!("<{uri}>"));
+        m.with_body(conference::CONTENT_TYPE, body.as_bytes().to_vec());
+        self.control_call_id = Some(call_id);
+        self.challenge_tried = false;
+        let bytes = m.serialize();
+        self.auth_retry = Some(m);
+        Some(bytes)
     }
 
     /// Set the local video port to accept a peer's mid-call add-video on (None declines, keeping audio).
@@ -290,29 +336,50 @@ impl Engine {
             &format!("<{aor}>"),
         );
         m.set("Expires", "120");
+        if !self.device_info.is_empty() {
+            m.set("X-Device-Info", &self.device_info.clone());
+        }
         let bytes = m.serialize();
         self.auth_retry = Some(m);
         bytes
     }
 
     /// Place an outbound call; `video` is the local video RTP port when calling with video.
+    /// With conferences on, an extension call (incl. a fixed room like 9001, or a rejoin to meet-…) asks for
+    /// the member list too; outside numbers never do.
     pub fn invite(&mut self, target_user: &str, video: Option<u16>) -> Vec<u8> {
+        let ask = self.conference_caps.is_some()
+            && (conference::is_extension(target_user) || target_user.starts_with("meet-"));
+        self.invite_with(target_user, video, ask)
+    }
+
+    /// Start a conference: one INVITE to `1202*1203*…` (the server calls everyone and mixes).
+    pub fn invite_conference(&mut self, target: &str, video: Option<u16>) -> Vec<u8> {
+        self.invite_with(target, video, true)
+    }
+
+    fn invite_with(&mut self, target_user: &str, video: Option<u16>, conference: bool) -> Vec<u8> {
         let uri = format!("sip:{}@{}", target_user, self.acct.domain);
         let call_id = token(12);
         let from_tag = token(6);
         let body = self.make_offer(video);
         let mut m = self.base("INVITE", &uri, &call_id, &from_tag, &format!("<{uri}>"));
+        if conference {
+            m.set("X-LineFacet-Conference", "1");
+        }
         m.with_body("application/sdp", body);
         self.challenge_tried = false;
         self.call = Some(Dialog {
             call_id,
             from_tag,
             to_tag: String::new(),
-            remote_target: uri,
+            remote_target: uri.clone(),
             cseq: self.cseq,
             local_audio: self.acct.local_port_media(),
             local_video: video,
             incoming: false,
+            peer_uri: uri,
+            conference,
         });
         let bytes = m.serialize();
         self.auth_retry = Some(m);
@@ -329,14 +396,25 @@ impl Engine {
     pub fn hangup(&mut self) -> Option<Vec<u8>> {
         let d = self.call.take()?;
         if d.to_tag.is_empty() {
-            return None; // not yet established; a CANCEL path would go here
+            // Not answered yet: CANCEL the INVITE (same Via branch, CSeq number, To without tag).
+            let inv = self.auth_retry.as_ref().filter(|m| {
+                m.method() == Some("INVITE") && m.header("Call-ID") == Some(d.call_id.as_str())
+            })?;
+            let num = inv.header("CSeq")?.split_whitespace().next()?.to_string();
+            let mut m = Message::request("CANCEL", inv.start_line.split_whitespace().nth(1)?);
+            for h in ["Via", "From", "To", "Call-ID"] {
+                m.set(h, inv.header(h)?);
+            }
+            m.set("Max-Forwards", "70")
+                .set("CSeq", &format!("{num} CANCEL"));
+            return Some(m.serialize());
         }
         self.cseq += 1;
         let mut m = Message::request("BYE", &d.remote_target);
         m.set("Via", &self.via())
             .set("Max-Forwards", "70")
             .set("From", &format!("<{}>;tag={}", self.aor(), d.from_tag))
-            .set("To", &format!("<{}>;tag={}", d.remote_target, d.to_tag))
+            .set("To", &format!("<{}>;tag={}", d.peer_uri, d.to_tag))
             .set("Call-ID", &d.call_id)
             .set("CSeq", &format!("{} BYE", self.cseq));
         Some(m.serialize())
@@ -357,6 +435,11 @@ impl Engine {
             }
         }
         m.set("Contact", &self.contact());
+        // A conference invitation: ask for the member list in our 200.
+        let conference = req.header("X-LineFacet-Conference").is_some();
+        if conference {
+            m.set("X-LineFacet-Conference", "1");
+        }
         let body = self.make_offer(video);
         m.with_body("application/sdp", body);
         let remote_target = req
@@ -372,6 +455,8 @@ impl Engine {
             local_audio: self.acct.local_port_media(),
             local_video: video,
             incoming: true,
+            peer_uri: uri_in(req.header("From").unwrap_or("")),
+            conference,
         });
         Some(m.serialize())
     }
@@ -454,7 +539,16 @@ impl Engine {
                     self.registered = true;
                     self.file_service =
                         msg.header("X-LineFacet-Files").and_then(FileService::parse);
+                    self.conference_caps =
+                        conference::parse_caps(msg.header("X-LineFacet-Conference"));
                     vec![Action::Registered]
+                } else if let Some(u) = (code == 403)
+                    .then(|| conference::parse_upgrade(msg.header("X-LineFacet-Upgrade")))
+                    .flatten()
+                {
+                    // Below the minimum version: not a password problem, and not to be retried by itself.
+                    self.registered = false;
+                    vec![Action::UpgradeRequired(u)]
                 } else if code >= 400 {
                     vec![Action::RegisterFailed(code)]
                 } else {
@@ -475,16 +569,70 @@ impl Engine {
                     }
                     acts.push(self.ack_action(msg));
                     acts.push(self.connected_from_sdp(&msg.body));
+                    if let Some(info) = conference::parse_info(msg.header("X-LineFacet-Conference"))
+                    {
+                        acts.push(Action::Conference(info));
+                    }
                     acts
                 } else if code >= 300 {
-                    self.call = None;
-                    vec![Action::Ended(format!("呼叫失败 {code}"))]
+                    let asked = self.call.take().map(|d| d.conference).unwrap_or(false);
+                    let reason = reason_of(msg);
+                    // A final non-2xx answer is ACKed inside the INVITE transaction, or the server resends it.
+                    let mut acts: Vec<Action> = self.non2xx_ack(msg).into_iter().collect();
+                    if code == 487 {
+                        acts.push(Action::Ended("已取消".into()));
+                        return acts;
+                    }
+                    if code == 403 && reason.to_ascii_lowercase().contains("register first") {
+                        acts.push(Action::RegisterAgain);
+                    }
+                    let why =
+                        conference::failure(code, &reason, msg.header("Warning").unwrap_or(""))
+                            .filter(|_| {
+                                asked || reason.to_ascii_lowercase().contains("conference")
+                            });
+                    acts.push(Action::Ended(match why {
+                        Some(t) => format!("{t}（SIP {code}）"),
+                        None => format!("呼叫失败 {code}"),
+                    }));
+                    acts
                 } else {
                     vec![]
                 }
             }
+            "MESSAGE" => {
+                let ours = self.control_call_id.is_some()
+                    && msg.header("Call-ID") == self.control_call_id.as_deref();
+                if !ours || code < 200 {
+                    return vec![];
+                }
+                self.control_call_id = None;
+                if code < 300 {
+                    return vec![]; // 202: the result shows in the next member list
+                }
+                let text = conference::failure(code, &reason_of(msg), "")
+                    .unwrap_or_else(|| format!("会议操作失败（SIP {code}）"));
+                vec![Action::ConferenceRefused(text)]
+            }
             _ => vec![],
         }
+    }
+
+    /// ACK for a 3xx–6xx INVITE answer: same request URI, Via branch and CSeq number as the INVITE,
+    /// To from the answer (with its tag).
+    fn non2xx_ack(&self, resp: &Message) -> Option<Action> {
+        let inv = self.auth_retry.as_ref().filter(|m| {
+            m.method() == Some("INVITE") && m.header("Call-ID") == resp.header("Call-ID")
+        })?;
+        let num = inv.header("CSeq")?.split_whitespace().next()?.to_string();
+        let mut m = Message::request("ACK", inv.start_line.split_whitespace().nth(1)?);
+        m.set("Via", inv.header("Via")?)
+            .set("Max-Forwards", "70")
+            .set("From", inv.header("From")?)
+            .set("To", resp.header("To").or_else(|| inv.header("To"))?)
+            .set("Call-ID", inv.header("Call-ID")?)
+            .set("CSeq", &format!("{num} ACK"));
+        Some(Action::Send(m.serialize()))
     }
 
     fn ack_action(&mut self, resp: &Message) -> Action {
@@ -587,7 +735,9 @@ impl Engine {
                 let in_dialog = self
                     .call
                     .as_ref()
-                    .map(|d| !d.to_tag.is_empty() && Some(d.call_id.as_str()) == msg.header("Call-ID"))
+                    .map(|d| {
+                        !d.to_tag.is_empty() && Some(d.call_id.as_str()) == msg.header("Call-ID")
+                    })
                     .unwrap_or(false);
                 if in_dialog {
                     return self.handle_reinvite(msg);
@@ -599,6 +749,10 @@ impl Engine {
                     .unwrap_or(false);
                 let mut acts = vec![Action::Send(self.reply(msg, 180, "Ringing").serialize())];
                 acts.push(Action::Incoming { from, video });
+                // "1201 邀请您参加会议": the invitation carries the conference id, owner and members.
+                if let Some(info) = conference::parse_info(msg.header("X-LineFacet-Conference")) {
+                    acts.push(Action::Conference(info));
+                }
                 acts
             }
             "BYE" => {
@@ -622,6 +776,11 @@ impl Engine {
                     .unwrap_or("")
                     .to_ascii_lowercase();
                 let ok = Action::Send(self.reply(msg, 200, "OK").serialize()); // reply 200 at once
+                if ctype.starts_with(conference::CONTENT_TYPE) {
+                    // Member list: answered 200 first, then shown as members — never as a text message.
+                    let body = String::from_utf8_lossy(&msg.body).to_string();
+                    return vec![ok, Action::ConferenceRoster(body)];
+                }
                 if ctype.starts_with(FILE_CONTENT_TYPE) {
                     match messaging::parse_incoming(&String::from_utf8_lossy(&msg.body)) {
                         Some((info, message)) => vec![
@@ -650,6 +809,15 @@ impl Account {
     pub fn local_port_media(&self) -> u16 {
         40000
     }
+}
+
+/// Reason phrase of a response status line ("SIP/2.0 403 Extensions Only" → "Extensions Only").
+fn reason_of(msg: &Message) -> String {
+    msg.start_line
+        .splitn(3, ' ')
+        .nth(2)
+        .unwrap_or("")
+        .to_string()
 }
 
 fn param(header: &str, name: &str) -> Option<String> {

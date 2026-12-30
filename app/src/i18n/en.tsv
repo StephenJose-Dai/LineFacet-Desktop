@@ -9,15 +9,33 @@
 简体中文	
 繁體中文	
 上传响应无法解析	Can’t parse the upload response
-设置环境变量后再运行：\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\n命令：dial <分机> | video <分机> | sms <分机> <内容> | answer | vanswer | hangup | quit	Set the environment variables, then run:\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\nCommands: dial <ext> | video <ext> | sms <ext> <text> | answer | vanswer | hangup | quit
-已发送注册请求。输入命令（dial/video/sms/answer/vanswer/hangup/quit）：	Registration request sent. Enter a command (dial/video/sms/answer/vanswer/hangup/quit):
+设置环境变量后再运行：\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\n命令：dial <分机> | video <分机> | conf <分机,分机> | sms <分机> <内容> | answer | vanswer | hangup | quit	Set the environment variables, then run:\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\nCommands: dial <ext> | video <ext> | conf <ext,ext> | sms <ext> <text> | answer | vanswer | hangup | quit
+已发送注册请求。输入命令（dial/video/conf/sms/answer/vanswer/hangup/quit）：	Registration request sent. Enter a command (dial/video/conf/sms/answer/vanswer/hangup/quit):
 未知命令	Unknown command
 输出音频错误：	Audio output error: 
 输入音频错误：	Audio input error: 
+正在呼叫	Calling
+响铃中	Ringing
+已加入	Joined
+已离开	Left
+被移出	Removed
+忙线	Busy
+拒绝	Declined
+无人接听	No answer
+不在线	Offline
+无法加入	Couldn’t join
+回到会议	Back to the meeting
 服务器地址无效	Invalid server address
 正在注册…	Registering…
 已发送注册请求	Registration request sent
 无法建立 UDP：	Can’t set up UDP: 
+通话结束：	Call ended: 
+会议最多 	Conferences allow at most 
+ 人（含自己）	 people (including you)
+会议人数已满	The conference is full
+正在邀请…	Inviting…
+外线通话不能转为会议	Calls with outside numbers can’t become a conference
+已转为会议	Turned into a conference
 读取文件失败：	Couldn’t read file: 
 已发送文件 	Sent file 
  给 	 to 
@@ -44,11 +62,16 @@
 视频启动失败：	Couldn’t start video: 
 来电：	Incoming: 
 （视频）	 (video)
-通话结束：	Call ended: 
 短信 	SMS 
 收到文件 	File from 
 字节	bytes
 LineFacet 桌面软电话	LineFacet Desktop Softphone
+最低版本：	Minimum version: 
+当前版本：	This version: 
+账号和密码已保留，更新后重新打开即可登录。	Your account and password are kept; open the app again after updating to sign in.
+去更新	Update
+重试	Retry
+返回登录	Back to sign-in
 分机号	Extension
 密码	Password
 认证域	Realm
@@ -59,6 +82,7 @@ LineFacet 桌面软电话	LineFacet Desktop Softphone
 录音	Recording
 通话录音到 recordings/	Record calls to recordings/
 连接并注册	Connect and register
+邀请您参加会议	invites you to a conference
 接听	Answer
 视频接听	Answer with video
 拒接	Decline
@@ -75,6 +99,11 @@ LineFacet 桌面软电话	LineFacet Desktop Softphone
 拨号	Dialer
 📞 呼叫	📞 Call
 🎥 视频呼叫	🎥 Video call
+多方会议	Conference
+分机号，用逗号隔开	Extensions, separated by commas
+👥 语音会议	👥 Voice conference
+👥 视频会议	👥 Video conference
+只能邀请本服务器的分机，外线号码不能参加。	Only this server’s extensions can join; outside numbers can’t.
 短信	Messages
 发给	To
 发送短信	Send message
@@ -86,3 +115,16 @@ LineFacet 桌面软电话	LineFacet Desktop Softphone
 下载	Download
 收藏为表情	Save as sticker
 日志	Log
+会议室	Meeting room
+人在会议中	in the meeting
+我	me
+主持人	host
+已静音	Muted
+取消静音	Unmute
+静音	Mute
+移出会议	Remove from conference
+再次呼叫	Call again
+加人	Add people
+结束会议	End conference
+加人（转为会议）	Add people (make it a conference)
+会先结束当前通话，约 1 秒后重新呼叫对方和新成员进入会议。	The current call ends first; about a second later the other party and the new people are called into the conference.

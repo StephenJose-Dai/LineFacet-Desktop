@@ -11,15 +11,72 @@ use linefacet_engine::transport::{Driver, Event, PacketSink};
 
 /// Commands from the UI to the worker.
 pub enum Command {
-    Dial { target: String, video: Option<u16> },
-    Answer { video: Option<u16> },
+    Dial {
+        target: String,
+        video: Option<u16>,
+    },
+    Answer {
+        video: Option<u16>,
+    },
     Decline,
     Hangup,
-    Sms { target: String, text: String },
-    SendFile { target: String, id: String },
-    AddVideo { video: u16 },
+    Sms {
+        target: String,
+        text: String,
+    },
+    SendFile {
+        target: String,
+        id: String,
+    },
+    AddVideo {
+        video: u16,
+    },
     DropVideo,
+    /// Start a conference: target `1202*1203*…` (extensions only, checked by the caller).
+    DialConference {
+        target: String,
+        video: Option<u16>,
+    },
+    /// Conference control MESSAGE to the conference id (invite/mute/remove/end body).
+    Conference {
+        id: String,
+        body: String,
+    },
+    /// Register again now (the user pressed retry after a version refusal).
+    Register,
     Quit,
+}
+
+/// `X-Device-Info` for the server's minimum-version check: `os` must start with Windows/macOS/Linux and
+/// `app` is the release version (written into Cargo.toml by the release workflow). No `;` inside values.
+pub fn device_info() -> String {
+    let clean = |s: &str| -> String {
+        s.chars()
+            .filter(|c| *c != ';' && !c.is_control())
+            .take(100)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    let os = match std::env::consts::OS {
+        "windows" => "Windows".to_string(),
+        "macos" => "macOS".to_string(),
+        "linux" => std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|t| {
+                t.lines()
+                    .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+                    .map(|v| format!("Linux {}", v.trim_matches('"')))
+            })
+            .unwrap_or_else(|| "Linux".to_string()),
+        other => other.to_string(),
+    };
+    format!(
+        "os={}; app={}; model=LineFacet Desktop {}",
+        clean(&os),
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::ARCH
+    )
 }
 
 struct UdpSink {
@@ -51,10 +108,19 @@ pub fn spawn(
         let now = || start.elapsed().as_millis() as u64;
         let mut d = Driver::new(account, sink);
         d.set_accept_video_port(Some(40002)); // accept a peer's mid-call add-video on our fixed video port
+        d.set_device_info(&device_info());
         d.register(now());
-        let mut buf = [0u8; 2048];
+        // Large enough for a conference member list (tens of members) in one datagram.
+        let mut buf = vec![0u8; 65535];
         loop {
-            while let Ok(cmd) = crx.try_recv() {
+            loop {
+                let cmd = match crx.try_recv() {
+                    Ok(c) => c,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    // The app dropped the worker (re-login, back to the login screen): end the thread and free
+                    // the SIP port instead of spinning on a dead channel.
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                };
                 match cmd {
                     Command::Dial { target, video } => d.dial(&target, video),
                     Command::Answer { video } => d.answer(video),
@@ -64,6 +130,9 @@ pub fn spawn(
                     Command::SendFile { target, id } => d.send_file(&target, &id),
                     Command::AddVideo { video } => d.add_video(video),
                     Command::DropVideo => d.drop_video(),
+                    Command::DialConference { target, video } => d.dial_conference(&target, video),
+                    Command::Conference { id, body } => d.conference_control(&id, &body),
+                    Command::Register => d.register(now()),
                     Command::Quit => return,
                 }
             }

@@ -102,9 +102,8 @@ impl FileClient {
     pub fn upload(&mut self, name: &str, bytes: &[u8]) -> Result<FileInfo, String> {
         let uri = format!("/v1/files?name={}", percent(name));
         match self.request("POST", &uri, Some(bytes)) {
-            Ok((201, body)) => {
-                parse_info(&String::from_utf8_lossy(&body)).ok_or_else(|| crate::i18n::tr("上传响应无法解析"))
-            }
+            Ok((201, body)) => parse_info(&String::from_utf8_lossy(&body))
+                .ok_or_else(|| crate::i18n::tr("上传响应无法解析")),
             Ok((code, body)) => Err(http_err(code, &body)),
             Err(e) => Err(e),
         }

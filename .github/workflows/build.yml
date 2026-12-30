@@ -1,30 +1,90 @@
-name: build
+name: 编译与发布 LineFacet Desktop
 
-# Build and package the desktop app for Windows and Linux (x64 + x86), then publish every artifact
-# plus a SHA256SUMS.txt to the GitHub Release. Trigger by pushing a tag like v0.1.0, or run manually.
+# Same flow as the Android client: fill in the version and release notes, then choose to build and
+# publish, or build only. The version is written into Cargo.toml before compiling, so the program
+# (window title / --version), the .deb and the .rpm all carry it.
+#
+# Targets: Windows x64 / x86 / ARM64, Linux x64 / x86 / ARM64. ARM builds run natively on GitHub's
+# arm64 runners (ubuntu-22.04-arm, windows-11-arm), so no cross sysroot is needed.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号，例如 0.6.0（三段数字，必须比上一版新）'
+        required: true
+        type: string
+      notes:
+        description: '更新内容（换行输入 \n），会显示在 Release 里'
+        required: true
+        type: string
+      mode:
+        description: '操作'
+        required: true
+        type: choice
+        default: '编译并发布'
+        options: ['编译并发布', '仅编译']
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: linefacet-desktop-release
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # ---------------- Linux: deb + rpm + AppImage (x64), portable tarball (x64 and x86) ----------------
+  # ---------------- Check the version once; every build uses the cleaned value ----------------
+  prepare:
+    name: 检查版本号 ${{ inputs.version }}
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PUBLISH: ${{ inputs.mode == '编译并发布' }}
+      VERSION: ${{ inputs.version }}
+      NOTES: ${{ inputs.notes }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        shell: bash
+        run: |
+          latest=''
+          if [ "$PUBLISH" = true ]; then
+            latest="$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // ""')"
+          fi
+          v="$(python3 tools/release.py check "$VERSION" --latest "$latest")"
+          if [ "$PUBLISH" = true ] && gh release view "$v" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::版本 $v 已经发布过，请换一个版本号"; exit 1
+          fi
+          [ -n "$(printf '%s' "$NOTES" | tr -d '[:space:]')" ] || { echo "::error::更新内容不能为空"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+  # ---------------- Linux: portable tarball (all), .deb/.rpm/AppImage (x64, arm64) ----------------
   linux:
-    runs-on: ubuntu-22.04   # older glibc than ubuntu-latest -> installs on Kylin / UOS / Deepin too
+    name: Linux ${{ matrix.arch }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}   # 22.04: older glibc -> also installs on Kylin / UOS / Deepin
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { arch: x64, target: x86_64-unknown-linux-gnu, native: true }
-          - { arch: x86, target: i686-unknown-linux-gnu,  native: false }
+          - { arch: x64,   runner: ubuntu-22.04,     target: x86_64-unknown-linux-gnu,  cross32: false, packages: true, deb: amd64, rpm: x86_64,  appimage: x86_64 }
+          - { arch: arm64, runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, cross32: false, packages: true, deb: arm64, rpm: aarch64, appimage: aarch64 }
+          - { arch: x86,   runner: ubuntu-22.04,     target: i686-unknown-linux-gnu,    cross32: true,  packages: false }
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
+
+      - name: 写入版本号
+        run: python3 tools/release.py set-version "$VERSION"
 
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -35,52 +95,65 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: System libraries (GUI, audio, camera)
+      - name: 系统库（界面、声音、摄像头）
+        if: ${{ !matrix.cross32 }}
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config cmake nasm \
-            libasound2-dev libssl-dev \
-            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libasound2-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxkbcommon-dev libwayland-dev libgtk-3-dev libv4l-dev
-          if [ "${{ matrix.native }}" != "true" ]; then
-            sudo dpkg --add-architecture i386
-            sudo apt-get update
-            sudo apt-get install -y gcc-multilib g++-multilib \
-              libasound2-dev:i386 libssl-dev:i386 libxcb1-dev:i386 \
-              libxkbcommon-dev:i386 libgtk-3-dev:i386 || echo "some 32-bit libs missing; portable build is best-effort"
-          fi
 
-      - name: Build (release)
+      # 32-bit: install only the i386 development libraries (mixing amd64 and i386 -dev packages
+      # conflicts), and point pkg-config at them. Missing libraries now fail the job instead of
+      # being skipped, which is what produced the alsa-sys "cross-compilation" error.
+      - name: 32 位系统库（i386）
+        if: ${{ matrix.cross32 }}
         run: |
-          if [ "${{ matrix.native }}" = "true" ]; then
-            cargo build --release --bin linefacet --features gui
-          else
-            cargo build --release --bin linefacet --features gui --target ${{ matrix.target }}
-          fi
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake nasm gcc-multilib g++-multilib \
+            libasound2-dev:i386 libgtk-3-dev:i386 libxkbcommon-dev:i386 \
+            libxcb1-dev:i386 libxcb-render0-dev:i386 libxcb-shape0-dev:i386 libxcb-xfixes0-dev:i386 \
+            libv4l-dev:i386
+          {
+            echo "PKG_CONFIG_ALLOW_CROSS=1"
+            echo "PKG_CONFIG_PATH=/usr/lib/i386-linux-gnu/pkgconfig:/usr/share/pkgconfig"
+            echo "PKG_CONFIG_LIBDIR=/usr/lib/i386-linux-gnu/pkgconfig:/usr/share/pkgconfig"
+          } >> "$GITHUB_ENV"
 
-      - name: Portable tarball
+      - name: 编译（release）
+        run: cargo build --release --bin linefacet --features gui --target ${{ matrix.target }}
+
+      - name: 核对版本号
+        if: ${{ !matrix.cross32 }}
+        run: |
+          strings "target/${{ matrix.target }}/release/linefacet" | grep -qF "LineFacet $VERSION" \
+            || strings "target/${{ matrix.target }}/release/linefacet" | grep -qF "$VERSION" \
+            || { echo "::error::程序里没有写入版本号 $VERSION"; exit 1; }
+
+      - name: 便携版 tar.gz
         run: |
           mkdir -p dist stage/linefacet
-          if [ "${{ matrix.native }}" = "true" ]; then BIN=target/release/linefacet; else BIN=target/${{ matrix.target }}/release/linefacet; fi
-          cp "$BIN" stage/linefacet/
+          cp "target/${{ matrix.target }}/release/linefacet" stage/linefacet/
           cp README.md LICENSE packaging/linefacet.desktop packaging/linefacet.png stage/linefacet/ 2>/dev/null || true
-          tar -C stage -czf "dist/LineFacet-Desktop_${{ github.ref_name }}_linux-${{ matrix.arch }}.tar.gz" linefacet
+          tar -C stage -czf "dist/LineFacet-Desktop_${VERSION}_linux-${{ matrix.arch }}.tar.gz" linefacet
 
-      - name: Packages (.deb, .rpm, AppImage) — x64 only
-        if: matrix.native == true
+      - name: 安装包（.deb / .rpm / AppImage）
+        if: ${{ matrix.packages }}
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
+          # cargo-deb / generate-rpm expect the binary at target/release.
+          mkdir -p target/release
+          cp "target/${{ matrix.target }}/release/linefacet" target/release/linefacet
           cargo install cargo-deb cargo-generate-rpm --locked
-          # .deb
-          cargo deb -p linefacet-desktop --no-build
-          cp target/debian/*.deb "dist/LineFacet-Desktop_${{ github.ref_name }}_amd64.deb"
-          # .rpm
+          cargo deb -p linefacet-desktop --no-build --no-strip
+          cp target/debian/*.deb "dist/LineFacet-Desktop_${VERSION}_${{ matrix.deb }}.deb"
           cargo generate-rpm -p app
-          cp target/generate-rpm/*.rpm "dist/LineFacet-Desktop_${{ github.ref_name }}_x86_64.rpm"
-          # AppImage (bundles libs -> runs on mainstream distros and Kylin/UOS/Deepin)
-          curl -L -o linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          cp target/generate-rpm/*.rpm "dist/LineFacet-Desktop_${VERSION}_${{ matrix.rpm }}.rpm"
+          curl -fL -o linuxdeploy "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-${{ matrix.appimage }}.AppImage"
           chmod +x linuxdeploy
           mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/256x256/apps
           cp target/release/linefacet AppDir/usr/bin/
@@ -88,24 +161,38 @@ jobs:
           cp packaging/linefacet.png AppDir/usr/share/icons/hicolor/256x256/apps/
           ./linuxdeploy --appdir AppDir --output appimage \
             --desktop-file packaging/linefacet.desktop --icon-file packaging/linefacet.png
-          mv LineFacet*.AppImage "dist/LineFacet-Desktop_${{ github.ref_name }}_x86_64.AppImage" 2>/dev/null || mv *.AppImage "dist/LineFacet-Desktop_${{ github.ref_name }}_x86_64.AppImage"
+          mv ./*.AppImage "dist/LineFacet-Desktop_${VERSION}_${{ matrix.appimage }}.AppImage"
 
       - uses: actions/upload-artifact@v4
         with:
           name: linux-${{ matrix.arch }}
           path: dist/*
+          if-no-files-found: error
 
-  # ---------------- Windows: zip (x64 + x86) ----------------
+  # ---------------- Windows: zip (x64, x86, ARM64) ----------------
   windows:
-    runs-on: windows-latest
+    name: Windows ${{ matrix.arch }}
+    needs: prepare
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { arch: x64, target: x86_64-pc-windows-msvc }
-          - { arch: x86, target: i686-pc-windows-msvc }
+          - { arch: x64,   runner: windows-latest,  target: x86_64-pc-windows-msvc,  nasm: true }
+          - { arch: x86,   runner: windows-latest,  target: i686-pc-windows-msvc,    nasm: true }
+          # openh264 uses no assembly on ARM (plain C), so no NASM there.
+          - { arch: arm64, runner: windows-11-arm,  target: aarch64-pc-windows-msvc, nasm: false }
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
+
+      - name: 写入版本号
+        run: python tools/release.py set-version "$env:VERSION"
 
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -116,47 +203,74 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
-      - name: NASM (for the H.264 codec build)
+      - name: NASM（H.264 编码库的汇编）
+        if: ${{ matrix.nasm }}
         run: choco install nasm -y
-        shell: pwsh
 
-      - name: Build (release)
-        run: cargo build --release --bin linefacet --features gui --target ${{ matrix.target }}
+      - name: 编译（release）
+        run: |
+          if ("${{ matrix.nasm }}" -eq "true") { $env:PATH = "C:\Program Files\NASM;$env:PATH" }
+          cargo build --release --bin linefacet --features gui --target ${{ matrix.target }}
 
-      - name: Zip
-        shell: pwsh
+      - name: 核对版本号
+        run: |
+          $bytes = [IO.File]::ReadAllBytes("target/${{ matrix.target }}/release/linefacet.exe")
+          $text = [Text.Encoding]::ASCII.GetString($bytes)
+          if (-not $text.Contains("$env:VERSION")) { Write-Output "::error::程序里没有写入版本号 $env:VERSION"; exit 1 }
+
+      - name: 打包 zip
         run: |
           New-Item -ItemType Directory -Force dist, stage\LineFacet | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/linefacet.exe" stage\LineFacet\
           Copy-Item README.md, LICENSE stage\LineFacet\ -ErrorAction SilentlyContinue
-          Compress-Archive -Path stage\LineFacet\* -DestinationPath "dist/LineFacet-Desktop_${{ github.ref_name }}_windows-${{ matrix.arch }}.zip"
+          Compress-Archive -Path stage\LineFacet\* -DestinationPath "dist/LineFacet-Desktop_$($env:VERSION)_windows-${{ matrix.arch }}.zip"
 
       - uses: actions/upload-artifact@v4
         with:
           name: windows-${{ matrix.arch }}
           path: dist/*
+          if-no-files-found: error
 
-  # ---------------- Collect, hash, publish ----------------
+  # ---------------- Collect, hash, then publish (or keep as a build artifact) ----------------
   release:
-    needs: [linux, windows]
+    name: ${{ inputs.mode }} ${{ needs.prepare.outputs.version }}
+    needs: [prepare, linux, windows]
     runs-on: ubuntu-22.04
-    if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      NOTES: ${{ inputs.notes }}
+      GH_TOKEN: ${{ github.token }}
+    defaults:
+      run:
+        shell: bash
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
 
-      - name: Gather and hash
+      - name: 汇总、校验、生成更新说明
         run: |
           mkdir -p release
           find artifacts -type f -exec cp {} release/ \;
-          cd release
-          sha256sum * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          python3 tools/release.py sums release
+          (cd release && sha256sum -c SHA256SUMS.txt)
+          python3 tools/release.py notes --version "$VERSION" --notes "$NOTES" --out release-notes.md
+          cat release-notes.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Publish release
-        uses: softprops/action-gh-release@v2
+      - name: 上传编译结果（仅编译）
+        if: inputs.mode == '仅编译'
+        uses: actions/upload-artifact@v4
         with:
-          files: release/*
-          fail_on_unmatched_files: true
-          generate_release_notes: true
+          name: LineFacet-Desktop-${{ env.VERSION }}
+          path: release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+      - name: 发布 Release
+        if: inputs.mode == '编译并发布'
+        run: gh release create "$VERSION" release/* --target "$GITHUB_SHA" --title "LineFacet Desktop $VERSION" --notes-file release-notes.md --latest

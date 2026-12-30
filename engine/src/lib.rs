@@ -10,6 +10,7 @@
 //! top of these building blocks.
 
 pub mod call;
+pub mod conference;
 pub mod g711;
 pub mod h264;
 pub mod messaging;

@@ -110,7 +110,9 @@ pub fn video_ffmpeg(path: &Path) -> Option<std::path::PathBuf> {
         .stderr(Stdio::null())
         .status();
     let ok = matches!(status, Ok(s) if s.success())
-        && std::fs::metadata(&out).map(|m| m.len() > 0).unwrap_or(false);
+        && std::fs::metadata(&out)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
     if ok {
         Some(out)
     } else {

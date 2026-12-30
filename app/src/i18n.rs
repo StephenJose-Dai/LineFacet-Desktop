@@ -107,7 +107,10 @@ pub fn tr_dyn(s: &str) -> String {
     }
     let mut best: Option<(&String, &String)> = None;
     for (k, v) in table.iter() {
-        if k.chars().count() >= 2 && s.starts_with(k.as_str()) && best.map_or(true, |(b, _)| k.len() > b.len()) {
+        if k.chars().count() >= 2
+            && s.starts_with(k.as_str())
+            && best.map_or(true, |(b, _)| k.len() > b.len())
+        {
             best = Some((k, v));
         }
     }

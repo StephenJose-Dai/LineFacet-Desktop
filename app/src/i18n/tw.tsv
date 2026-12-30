@@ -9,15 +9,33 @@
 简体中文	簡體中文
 繁體中文	繁體中文
 上传响应无法解析	上傳響應無法解析
-设置环境变量后再运行：\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\n命令：dial <分机> | video <分机> | sms <分机> <内容> | answer | vanswer | hangup | quit	設置環境變量後再運行：\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\n命令：dial <分機> | video <分機> | sms <分機> <內容> | answer | vanswer | hangup | quit
-已发送注册请求。输入命令（dial/video/sms/answer/vanswer/hangup/quit）：	已發送註冊請求。輸入命令（dial/video/sms/answer/vanswer/hangup/quit）：
+设置环境变量后再运行：\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\n命令：dial <分机> | video <分机> | conf <分机,分机> | sms <分机> <内容> | answer | vanswer | hangup | quit	設置環境變量後再運行：\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\n命令：dial <分機> | video <分機> | conf <分機,分機> | sms <分機> <內容> | answer | vanswer | hangup | quit
+已发送注册请求。输入命令（dial/video/conf/sms/answer/vanswer/hangup/quit）：	已發送註冊請求。輸入命令（dial/video/conf/sms/answer/vanswer/hangup/quit）：
 未知命令	未知命令
 输出音频错误：	輸出音頻錯誤：
 输入音频错误：	輸入音頻錯誤：
+正在呼叫	正在呼叫
+响铃中	響鈴中
+已加入	已加入
+已离开	已離開
+被移出	被移出
+忙线	忙線
+拒绝	拒絕
+无人接听	無人接聽
+不在线	不在線
+无法加入	無法加入
+回到会议	回到會議
 服务器地址无效	服務器地址無效
 正在注册…	正在註冊…
 已发送注册请求	已發送註冊請求
 无法建立 UDP：	無法建立 UDP：
+通话结束：	通話結束：
+会议最多 	會議最多 
+ 人（含自己）	 人（含自己）
+会议人数已满	會議人數已滿
+正在邀请…	正在邀請…
+外线通话不能转为会议	外線通話不能轉爲會議
+已转为会议	已轉爲會議
 读取文件失败：	讀取文件失敗：
 已发送文件 	已發送文件 
  给 	 給 
@@ -44,11 +62,16 @@
 视频启动失败：	視頻啓動失敗：
 来电：	來電：
 （视频）	（視頻）
-通话结束：	通話結束：
 短信 	短信 
 收到文件 	收到文件 
 字节	字節
 LineFacet 桌面软电话	LineFacet 桌面軟電話
+最低版本：	最低版本：
+当前版本：	當前版本：
+账号和密码已保留，更新后重新打开即可登录。	賬號和密碼已保留，更新後重新打開即可登錄。
+去更新	去更新
+重试	重試
+返回登录	返回登錄
 分机号	分機號
 密码	密碼
 认证域	認證域
@@ -59,6 +82,7 @@ LineFacet 桌面软电话	LineFacet 桌面軟電話
 录音	錄音
 通话录音到 recordings/	通話錄音到 recordings/
 连接并注册	連接並註冊
+邀请您参加会议	邀請您參加會議
 接听	接聽
 视频接听	視頻接聽
 拒接	拒接
@@ -75,6 +99,11 @@ LineFacet 桌面软电话	LineFacet 桌面軟電話
 拨号	撥號
 📞 呼叫	📞 呼叫
 🎥 视频呼叫	🎥 視頻呼叫
+多方会议	多方會議
+分机号，用逗号隔开	分機號，用逗號隔開
+👥 语音会议	👥 語音會議
+👥 视频会议	👥 視頻會議
+只能邀请本服务器的分机，外线号码不能参加。	只能邀請本服務器的分機，外線號碼不能參加。
 短信	短信
 发给	發給
 发送短信	發送短信
@@ -86,3 +115,16 @@ LineFacet 桌面软电话	LineFacet 桌面軟電話
 下载	下載
 收藏为表情	收藏爲表情
 日志	日誌
+会议室	會議室
+人在会议中	人在會議中
+我	我
+主持人	主持人
+已静音	已靜音
+取消静音	取消靜音
+静音	靜音
+移出会议	移出會議
+再次呼叫	再次呼叫
+加人	加人
+结束会议	結束會議
+加人（转为会议）	加人（轉爲會議）
+会先结束当前通话，约 1 秒后重新呼叫对方和新成员进入会议。	會先結束當前通話，約 1 秒後重新呼叫對方和新成員進入會議。

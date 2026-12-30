@@ -1,6 +1,6 @@
 # LineFacet Desktop
 
-LineFacet 的桌面软电话（Windows / Linux），用 **Rust** 从零编写，注册 SIP 分机后进行 PCMA/PCMU 语音通话、
+LineFacet 的桌面软电话（Windows / Linux，x64 / x86 / ARM64），用 **Rust** 从零编写，注册 SIP 分机后进行 PCMA/PCMU 语音通话、
 **H.264 视频通话**、收发短信和录音，和安卓版、Linefacet 电脑版互通。对接 Linefacet 服务端 **V26.12.272900+**。
 
 > 配套的安卓客户端见 LineFacet-Android。本仓库是独立的桌面端实现。
@@ -30,6 +30,8 @@ LineFacet 的桌面软电话（Windows / Linux），用 **Rust** 从零编写，
 - ✅ **音频输入/输出设备选择**:拨号界面可选麦克风和扬声器(`cpal` 枚举,空=系统默认),可刷新设备列表。
 - ✅ **三种界面语言（简体中文 / 繁體中文 / English）**：界面顶部可切换语言，支持“跟随系统”（按系统区域自动）或手动指定，选择会记住（`settings/lang`）。繁体用短语词表 + 简→繁逐字兜底，英文用词典，覆盖登录、拨号、来电、通话、短信、设置、日志等全部界面文案与引擎状态/通话提示，服务端错误明细、通话结束原因和控制台调试输出也随语言切换。
 - ✅ **视频通话中关闭/开启摄像头**:“🚫 关闭摄像头”停止本机摄像头(nokhwa `stop_stream`,摄像头灯灭、不再发送画面),仍能看到对方;再点“📷 开启摄像头”恢复(自动补关键帧)。与“切回语音”不同——关摄像头仍在视频通话里。
+- ✅ **多方会议（服务端 V26.12.300600+，只限分机）**：服务端混音、拼宫格，客户端仍只有一路通话。拨号区输入多个分机发起语音/视频会议（INVITE 到 `1202*1203`，带 `X-LineFacet-Conference: 1`）；通话中加人（两人分机通话会先 BYE，约 1 秒后呼叫“对方*新成员”）；成员列表 MESSAGE 回 200 后显示，不进短信；主持人静音/移出/结束会议；掉线后「回到会议」。外线号码不能参加。
+- ✅ **客户端最低版本（服务端 V26.12.292000+）**：每次 REGISTER 带 `X-Device-Info: os=…; app=<版本>`；`403` + `X-LineFacet-Upgrade` 时显示更新提示并停止自动重新注册。
 - 🚧 后续打磨(需专门组件,暂未做):**回声消除**(需 WebRTC/Speex 等原生 DSP 库,会破坏纯 Rust 跨平台编译)、**视频码率自适应**(需 RTCP RR 丢包反馈 + 运行时改码率)。
 
 > 无头模式(可直接连你的服务端联调信令)：
@@ -53,20 +55,27 @@ cargo build --release --bin linefacet
 
 Linux 需要 GUI/音频/摄像头系统库（见 `.github/workflows/build.yml` 的安装列表）。
 
-## 发布产物（GitHub Actions 自动编译上传）
+## 发布新版本（GitHub Actions）
 
-推送 `v*` 标签即触发 `build` 工作流，产出并上传到 Release：
+和安卓版一样手动发布：仓库 **Actions → 编译与发布 LineFacet Desktop → Run workflow**，填写：
 
-| 平台 | 架构 | 产物 |
-|---|---|---|
-| Windows | x64 / x86 | `LineFacet-Desktop_<tag>_windows-x64.zip` / `…_x86.zip` |
-| Linux | x64 | `.deb`、`.rpm`、`.AppImage`、`.tar.gz` |
-| Linux | x86 | `.tar.gz`（便携，尽力支持） |
+- **版本号**：三段数字，例如 `0.6.0`，必须比已发布的最新版新。编译前写入 `Cargo.toml`，所以程序窗口标题、登录页右上角、`.deb`/`.rpm` 的版本都是这个号；工作流会核对程序里确实写入了它。
+- **更新内容**：换行输入 `\n`，显示在 Release 说明里。
+- **操作**：`编译并发布`（创建 Release，标签就是版本号）或 `仅编译`（产物作为工作流附件保留 3 天）。
 
-- **AppImage** 打包了依赖库，可在主流发行版及**银河麒麟 / 统信 UOS / Deepin** 上直接运行。
-- `.deb` 适用于 Debian/Ubuntu/Deepin/UOS/麒麟，`.rpm` 适用于 RHEL/openEuler/麒麟。
-- 为兼容较老系统（麒麟/UOS 的 glibc），Linux 在 `ubuntu-22.04` 上构建。
-- 每次发布附 **`SHA256SUMS.txt`** 校验文件。校验：`sha256sum -c SHA256SUMS.txt`。
+| 平台 | x64 | x86（32 位） | ARM64 |
+|---|---|---|---|
+| Windows | `windows-x64.zip` | `windows-x86.zip` | `windows-arm64.zip` |
+| Linux 便携版 | `linux-x64.tar.gz` | `linux-x86.tar.gz` | `linux-arm64.tar.gz` |
+| Debian/Ubuntu/Deepin/UOS/麒麟 | `amd64.deb` | — | `arm64.deb` |
+| RHEL/openEuler/麒麟 | `x86_64.rpm` | — | `aarch64.rpm` |
+| 通用 Linux | `x86_64.AppImage` | — | `aarch64.AppImage` |
+
+- **ARM64 在 GitHub 的原生 ARM 机器上编译**（`ubuntu-22.04-arm`、`windows-11-arm`），不靠交叉编译。
+- Windows ARM 用 wgpu（Direct3D 12）绘制界面：很多 ARM 电脑默认只有 OpenGL 1.1，用 OpenGL 会打不开窗口。
+- 32 位 Linux 在 x64 机器上编译，只安装 i386 版开发库并让 pkg-config 指向它们。
+- **AppImage** 打包了依赖库，可在主流发行版及**银河麒麟 / 统信 UOS / Deepin** 上直接运行；为兼容较老 glibc，Linux 在 22.04 上构建。
+- 每次发布附 **`SHA256SUMS.txt`**，校验：`sha256sum -c SHA256SUMS.txt`。
 
 ## 许可
 

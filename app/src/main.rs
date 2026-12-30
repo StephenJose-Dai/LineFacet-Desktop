@@ -71,7 +71,7 @@ fn headless() {
     println!("LineFacet Desktop {} (headless)", env!("CARGO_PKG_VERSION"));
     let Some((account, server)) = account_from_env() else {
         eprintln!(
-            "设置环境变量后再运行：\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\n命令：dial <分机> | video <分机> | sms <分机> <内容> | answer | vanswer | hangup | quit"
+            "设置环境变量后再运行：\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\n命令：dial <分机> | video <分机> | conf <分机,分机> | sms <分机> <内容> | answer | vanswer | hangup | quit"
         );
         return;
     };
@@ -87,7 +87,7 @@ fn headless() {
             println!("[事件] {e:?}");
         }
     });
-    println!("已发送注册请求。输入命令（dial/video/sms/answer/vanswer/hangup/quit）：");
+    println!("已发送注册请求。输入命令（dial/video/conf/sms/answer/vanswer/hangup/quit）：");
     let stdin = std::io::stdin();
     for line in stdin.lock().lines().map_while(Result::ok) {
         let parts: Vec<&str> = line.trim().splitn(3, ' ').collect();
@@ -108,6 +108,13 @@ fn headless() {
                 .send(udp::Command::Sms {
                     target: t.to_string(),
                     text: text.to_string(),
+                })
+                .ok(),
+            // conf 1202,1203 -> one INVITE to 1202*1203 (server-mixed conference, extensions only)
+            ["conf", list] => cmd
+                .send(udp::Command::DialConference {
+                    target: list.replace([',', ' '], "*"),
+                    video: None,
                 })
                 .ok(),
             ["answer"] => cmd.send(udp::Command::Answer { video: None }).ok(),
