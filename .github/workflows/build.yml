@@ -107,6 +107,9 @@ jobs:
       # 32-bit: install only the i386 development libraries (mixing amd64 and i386 -dev packages
       # conflicts), and point pkg-config at them. Missing libraries now fail the job instead of
       # being skipped, which is what produced the alsa-sys "cross-compilation" error.
+      # OPENH264_NO_ASM: openh264's 32-bit x86 assembly is not position-independent, so it cannot be
+      # linked into Rust's PIE executable (rust-lld: "relocation R_386_32 ... recompile with -fPIC").
+      # The plain C build of openh264 is used instead; the program stays PIE (address randomisation kept).
       - name: 32 位系统库（i386）
         if: ${{ matrix.cross32 }}
         run: |
@@ -121,6 +124,7 @@ jobs:
             echo "PKG_CONFIG_ALLOW_CROSS=1"
             echo "PKG_CONFIG_PATH=/usr/lib/i386-linux-gnu/pkgconfig:/usr/share/pkgconfig"
             echo "PKG_CONFIG_LIBDIR=/usr/lib/i386-linux-gnu/pkgconfig:/usr/share/pkgconfig"
+            echo "OPENH264_NO_ASM=1"
           } >> "$GITHUB_ENV"
 
       - name: 编译（release）

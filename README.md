@@ -73,7 +73,7 @@ Linux 需要 GUI/音频/摄像头系统库（见 `.github/workflows/build.yml` �
 
 - **ARM64 在 GitHub 的原生 ARM 机器上编译**（`ubuntu-22.04-arm`、`windows-11-arm`），不靠交叉编译。
 - Windows ARM 用 wgpu（Direct3D 12）绘制界面：很多 ARM 电脑默认只有 OpenGL 1.1，用 OpenGL 会打不开窗口。
-- 32 位 Linux 在 x64 机器上编译，只安装 i386 版开发库并让 pkg-config 指向它们。
+- 32 位 Linux 在 x64 机器上编译，只安装 i386 版开发库并让 pkg-config 指向它们；openh264 用纯 C 版本（它的 32 位汇编无法链接进 PIE 程序），视频编码会比 x64 稍慢。
 - **AppImage** 打包了依赖库，可在主流发行版及**银河麒麟 / 统信 UOS / Deepin** 上直接运行；为兼容较老 glibc，Linux 在 22.04 上构建。
 - 每次发布附 **`SHA256SUMS.txt`**，校验：`sha256sum -c SHA256SUMS.txt`。
 

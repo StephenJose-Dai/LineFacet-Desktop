@@ -115,8 +115,6 @@ impl AudioCall {
         }
         if let Some(dev) = input {
             if let Ok(cfg) = dev.default_input_config() {
-                let dev_rate = cfg.sample_rate().0;
-                let ch = cfg.channels() as usize;
                 let cap = capture.clone();
                 let s = build_input(&dev, &cfg, move |mono8k| {
                     let mut q = cap.lock().unwrap();
