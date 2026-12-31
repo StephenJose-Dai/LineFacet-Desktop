@@ -221,6 +221,218 @@ pub fn parse_video(sdp: &str) -> Option<VideoDesc> {
     None
 }
 
+/// One `m=` section of a peer's SDP, as written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Section {
+    pub kind: String,
+    pub port: u16,
+    pub proto: String,
+    pub fmts: Vec<String>,
+    pub lines: Vec<String>,
+}
+
+/// Split an SDP into its session-level lines and its media sections (in order).
+pub fn sections(sdp: &str) -> (Vec<String>, Vec<Section>) {
+    let mut session = Vec::new();
+    let mut out: Vec<Section> = Vec::new();
+    for raw in sdp.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(m) = line.strip_prefix("m=") {
+            let f: Vec<&str> = m.split_whitespace().collect();
+            out.push(Section {
+                kind: f.first().unwrap_or(&"").to_string(),
+                port: f
+                    .get(1)
+                    .and_then(|p| p.split('/').next()?.parse().ok())
+                    .unwrap_or(0),
+                proto: f.get(2).unwrap_or(&"RTP/AVP").to_string(),
+                fmts: f.iter().skip(3).map(|x| x.to_string()).collect(),
+                lines: Vec::new(),
+            });
+        } else if let Some(last) = out.last_mut() {
+            last.lines.push(line.to_string());
+        } else {
+            session.push(line.to_string());
+        }
+    }
+    (session, out)
+}
+
+/// The peer's audio stream as we will use it: address, the one codec we answer with (8 = A-law, 0 = µ-law),
+/// telephone-event, SRTP and direction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioOffer {
+    pub host: String,
+    pub port: u16,
+    pub rtcp_port: u16,
+    pub pt: u8,
+    pub dtmf_pt: Option<u8>,
+    pub secure: bool,
+    /// The peer's `a=crypto:` body (secure only).
+    pub crypto: Option<String>,
+    pub direction: String,
+    pub index: usize,
+}
+
+fn rtpmap_pt(lines: &[String], codec: &str) -> Option<u8> {
+    lines.iter().find_map(|l| {
+        let r = l.strip_prefix("a=rtpmap:")?;
+        let (pt, enc) = r.split_once(' ')?;
+        enc.to_ascii_uppercase()
+            .starts_with(codec)
+            .then(|| pt.trim().parse().ok())
+            .flatten()
+    })
+}
+
+/// Parse the first audio section. Picks the first of the offered payloads that is G.711 (static 8/0 or an
+/// rtpmap PCMA/PCMU). None = nothing we can talk (the caller answers 488).
+pub fn parse_audio_offer(sdp: &str) -> Option<AudioOffer> {
+    let (session, secs) = sections(sdp);
+    let (index, sec) = secs.iter().enumerate().find(|(_, s)| s.kind == "audio")?;
+    if sec.port == 0 || (sec.proto != "RTP/AVP" && sec.proto != "RTP/SAVP") {
+        return None;
+    }
+    let pcma = rtpmap_pt(&sec.lines, "PCMA/8000");
+    let pcmu = rtpmap_pt(&sec.lines, "PCMU/8000");
+    let pt = sec
+        .fmts
+        .iter()
+        .filter_map(|f| f.parse::<u8>().ok())
+        .find(|p| {
+            let mapped = sec
+                .lines
+                .iter()
+                .any(|l| l.starts_with(&format!("a=rtpmap:{p} ")));
+            (!mapped && (*p == 8 || *p == 0)) || Some(*p) == pcma || Some(*p) == pcmu
+        })?;
+    // the media layer encodes by static number: a dynamic PCMA/PCMU number is mapped to it
+    let pt = if Some(pt) == pcmu || pt == 0 { 0 } else { 8 };
+    let dtmf_pt = rtpmap_pt(&sec.lines, "TELEPHONE-EVENT/8000")
+        .filter(|p| sec.fmts.iter().any(|f| f == &p.to_string()));
+    let lines: Vec<&str> = sec.lines.iter().map(|s| s.as_str()).collect();
+    let sess: Vec<&str> = session.iter().map(|s| s.as_str()).collect();
+    let host = conn(&lines).or_else(|| conn(&sess))?;
+    // (0.0.0.0 is the old way to put a call on hold: accepted, the media layer just won't send)
+    host.parse::<Ipv4Addr>().ok()?;
+    let secure = sec.proto == "RTP/SAVP";
+    let crypto = if secure {
+        let c = sec.lines.iter().find_map(|l| {
+            let b = l.strip_prefix("a=crypto:")?;
+            crate::srtp::parse_crypto(b).map(|_| b.to_string())
+        });
+        Some(c?)
+    } else {
+        None
+    };
+    Some(AudioOffer {
+        host,
+        port: sec.port,
+        rtcp_port: rtcp_port(&lines).unwrap_or(sec.port.saturating_add(1)),
+        pt,
+        dtmf_pt,
+        secure,
+        crypto,
+        direction: direction_of(&lines)
+            .or_else(|| direction_of(&sess))
+            .unwrap_or_else(|| "sendrecv".into()),
+        index,
+    })
+}
+
+/// The direction we answer with: the mirror of the peer's.
+pub fn answer_direction(offer: &str) -> &'static str {
+    match offer {
+        "sendonly" => "recvonly",
+        "recvonly" => "sendonly",
+        "inactive" => "inactive",
+        _ => "sendrecv",
+    }
+}
+
+/// Our audio section for an answer: exactly the one chosen codec (+ telephone-event when offered).
+pub fn audio_answer(
+    host: &str,
+    port: u16,
+    offer: &AudioOffer,
+    crypto: Option<&str>,
+    direction: &str,
+) -> String {
+    let proto = if offer.secure { "RTP/SAVP" } else { "RTP/AVP" };
+    let mut fmts = offer.pt.to_string();
+    if let Some(d) = offer.dtmf_pt {
+        fmts.push_str(&format!(" {d}"));
+    }
+    let mut s = format!("m=audio {port} {proto} {fmts}\r\nc=IN IP4 {host}\r\n");
+    s.push_str(&format!(
+        "a=rtpmap:{} {}/8000\r\n",
+        offer.pt,
+        if offer.pt == 0 { "PCMU" } else { "PCMA" }
+    ));
+    if let Some(d) = offer.dtmf_pt {
+        s.push_str(&format!(
+            "a=rtpmap:{d} telephone-event/8000\r\na=fmtp:{d} 0-16\r\n"
+        ));
+    }
+    s.push_str("a=ptime:20\r\n");
+    s.push_str(&format!("a=rtcp:{}\r\n", port + 1));
+    if let Some(c) = crypto {
+        s.push_str(&format!("a=crypto:{c}\r\n"));
+    }
+    s.push_str(&format!("a={direction}\r\n"));
+    s
+}
+
+/// A complete answer that mirrors the offer section by section (same count and order, as RFC 3264 and the
+/// server require): our audio, our video when `video` is given and the peer offered usable H.264, and
+/// `port 0` for everything else. `audio_crypto`/`video_crypto` are our SDES lines (secure offers only).
+pub fn build_answer(
+    offer_sdp: &str,
+    host: &str,
+    audio_port: u16,
+    audio: &AudioOffer,
+    audio_crypto: Option<&str>,
+    video: Option<(u16, Option<&str>)>,
+    session_version: u32,
+) -> String {
+    let (_, secs) = sections(offer_sdp);
+    let peer_video = parse_video(offer_sdp).filter(|v| !v.disabled);
+    let mut s = format!(
+        "v=0\r\no=- 1 {session_version} IN IP4 {host}\r\ns=-\r\nc=IN IP4 {host}\r\nt=0 0\r\n"
+    );
+    for (i, sec) in secs.iter().enumerate() {
+        if i == audio.index {
+            s.push_str(&audio_answer(
+                host,
+                audio_port,
+                audio,
+                audio_crypto,
+                answer_direction(&audio.direction),
+            ));
+            continue;
+        }
+        match (&peer_video, video) {
+            (Some(v), Some((vp, crypto))) if sec.kind == "video" && v.index == i => {
+                s.push_str(&video_offer(
+                    host,
+                    vp,
+                    crypto,
+                    Some(vp + 1),
+                    answer_direction(&v.direction),
+                ));
+            }
+            _ => {
+                let fmt = sec.fmts.first().map(|f| f.as_str()).unwrap_or("0");
+                s.push_str(&format!("m={} 0 {} {fmt}\r\n", sec.kind, sec.proto));
+            }
+        }
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,5 +488,40 @@ mod tests {
             )
         );
         assert!(parse_video(&ok).unwrap().secure);
+    }
+
+    #[test]
+    fn answer_mirrors_offer() {
+        let offer = "v=0\r\no=- 1 1 IN IP4 10.0.0.9\r\ns=-\r\nc=IN IP4 10.0.0.9\r\nt=0 0\r\n\
+m=audio 7078 RTP/SAVP 0 8 101\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:8 PCMA/8000\r\na=rtpmap:101 telephone-event/8000\r\n\
+a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd\r\na=sendrecv\r\n\
+m=video 9078 RTP/SAVP 96\r\na=rtpmap:96 H264/90000\r\na=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwd\r\n";
+        let a = parse_audio_offer(offer).unwrap();
+        assert_eq!(
+            (a.pt, a.dtmf_pt, a.secure, a.port),
+            (0, Some(101), true, 7078)
+        );
+        // video declined: the answer still has two m-lines, the second at port 0
+        let ans = build_answer(offer, "10.0.0.5", 40000, &a, Some("1 X inline:Y"), None, 1);
+        assert!(ans.contains("m=audio 40000 RTP/SAVP 0 101\r\n"));
+        assert!(ans.contains("m=video 0 RTP/SAVP 96\r\n"));
+        assert_eq!(ans.matches("m=").count(), 2);
+        assert!(ans.contains("a=crypto:1 X inline:Y"));
+        // video accepted
+        let ans = build_answer(offer, "10.0.0.5", 40000, &a, None, Some((40002, None)), 1);
+        assert!(ans.contains("m=video 40002 RTP/AVP 96"));
+    }
+
+    #[test]
+    fn plain_offer_and_hold() {
+        let offer = "v=0\r\nc=IN IP4 10.0.0.9\r\nm=audio 7078 RTP/AVP 8\r\na=sendonly\r\n";
+        let a = parse_audio_offer(offer).unwrap();
+        assert_eq!(
+            (a.pt, a.secure, a.direction.as_str()),
+            (8, false, "sendonly")
+        );
+        let ans = build_answer(offer, "10.0.0.5", 40000, &a, None, None, 2);
+        assert!(ans.contains("a=recvonly"));
+        assert!(parse_audio_offer("v=0\r\nc=IN IP4 1.2.3.4\r\nm=audio 5 RTP/AVP 9\r\n").is_none());
     }
 }

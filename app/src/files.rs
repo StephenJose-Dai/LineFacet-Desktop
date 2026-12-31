@@ -49,7 +49,7 @@ impl FileClient {
     }
 
     /// One request with Digest; on 401 it parses the challenge and retries once. Returns (status, body).
-    fn request(
+    pub fn request(
         &mut self,
         method: &str,
         uri: &str,
@@ -60,6 +60,9 @@ impl FileClient {
             let mut req = self.agent.request(method, &url);
             if let Some(a) = self.auth(method, uri) {
                 req = req.set("Authorization", &a);
+            }
+            if body.is_some() && uri.starts_with("/v1/settings") {
+                req = req.set("Content-Type", "application/json");
             }
             let result = match body {
                 Some(b) => req.send_bytes(b),

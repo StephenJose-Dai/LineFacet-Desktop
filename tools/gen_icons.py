@@ -16,7 +16,7 @@ import cairosvg
 A = '{http://schemas.android.com/apk/res/android}'
 ICONS = ['ic_nav_dial', 'ic_nav_call', 'ic_nav_sms', 'ic_nav_settings', 'ic_nav_more', 'ic_nav_contacts',
          'ic_call_answer', 'ic_call_hangup', 'ic_call_video', 'ic_call_camera_off', 'ic_call_mic', 'ic_call_mic_off',
-         'ic_call_add_person', 'ic_call_people', 'ic_call_keypad', 'ic_call_speaker', 'ic_call_record']
+         'ic_call_add_person', 'ic_call_people', 'ic_call_keypad', 'ic_call_speaker', 'ic_call_record', 'ic_call_hold']
 
 
 EXTRA = {

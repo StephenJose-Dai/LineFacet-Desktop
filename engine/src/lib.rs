@@ -5,10 +5,10 @@
 //! video over RTP, SDES SRTP, RTCP PLI/FIR keyframes. Everything here uses bounded buffers and owns
 //! no OS resources, so it cannot leak across a long-running call.
 //!
-//! Status: `h264` (RFC 6184 packetisation) and `sdp` (H.264/audio SDP) are implemented and tested.
-//! SIP transaction/dialog handling, the RTP session, SRTP and the call state machine land next, on
-//! top of these building blocks.
+//! Modules: `call` (SIP transactions, registration, calls, messages), `transport` (timers + driver),
+//! `sdp`, `h264`, `rtp`, `srtp`, `g711`, `conference`, `messaging`, `block` (the user's blocking rules).
 
+pub mod block;
 pub mod call;
 pub mod conference;
 pub mod g711;

@@ -42,7 +42,7 @@ const KEYS: [(&str, &str); 12] = [
     ("#", ""),
 ];
 
-fn mmss(secs: u64) -> String {
+pub(super) fn mmss(secs: u64) -> String {
     if secs >= 3600 {
         format!("{}:{:02}:{:02}", secs / 3600, secs % 3600 / 60, secs % 60)
     } else {
@@ -82,6 +82,9 @@ impl App {
             self.note(tr("没有连接到服务器"));
             return;
         }
+        if !self.may_dial(&t) {
+            return;
+        }
         self.begin_outgoing(&t, video);
         self.send(Command::Dial {
             target: t,
@@ -99,27 +102,58 @@ impl App {
         self.show_add = false;
     }
 
+    /// Send what is in the box: to one or several numbers (up to 20, like the phone; each gets its own
+    /// message), at most 500 characters.
     fn send_sms_now(&mut self) {
-        let to = self.sms_to.trim().to_string();
-        let text = self.sms_text.trim().to_string();
-        if to.is_empty() || text.is_empty() {
+        let text: String = self.sms_text.trim().chars().take(500).collect();
+        let list: Vec<String> = self
+            .sms_to
+            .split([',', '，', '、', ';', '；'])
+            .map(|x| {
+                x.chars()
+                    .filter(|c| !c.is_whitespace() && *c != '-')
+                    .collect::<String>()
+            })
+            .filter(|x| !x.is_empty())
+            .collect();
+        if list.is_empty() || text.is_empty() {
             return;
         }
-        self.send(Command::Sms {
-            target: to.clone(),
-            text: text.clone(),
-        });
-        self.messages.push(Msg {
-            peer: to.clone(),
-            me: true,
-            at: records::unix_now(),
-            text,
-            file: None,
-            read: true,
-        });
+        if list.len() > 20 {
+            self.note(tr("一次最多发给 20 人"));
+            return;
+        }
+        for to in &list {
+            self.send_text(to, &text);
+        }
         records::save_messages(&mut self.messages);
         self.sms_text.clear();
-        self.chat_peer = to;
+        self.chat_peer = list[0].clone();
+        if list.len() == 1 {
+            self.sms_to = list[0].clone();
+        }
+    }
+
+    /// One text message, tracked until the server answers (red and resendable when it fails).
+    pub(super) fn send_text(&mut self, to: &str, text: &str) {
+        self.x.msg_seq += 1;
+        let tag = format!("m{}", self.x.msg_seq);
+        self.send(Command::Sms {
+            target: to.to_string(),
+            text: text.to_string(),
+            tag: tag.clone(),
+        });
+        self.messages.push(Msg {
+            peer: to.to_string(),
+            me: true,
+            at: records::unix_now(),
+            text: text.to_string(),
+            read: true,
+            tag,
+            state: if self.worker.is_some() { 1 } else { 2 },
+            ..Default::default()
+        });
+        self.messages_dirty = true;
     }
 
     /// Round icon button with the shared icons (callable from pages that do not get `icons`).
@@ -149,11 +183,16 @@ impl App {
             .clone();
         th::paint_background(ctx);
         self.header(ctx, &icons);
-        if self.screen == Screen::Login {
+        if self.gate(ctx) {
+            return;
+        }
+        // the pages open only once the server has accepted the registration
+        if self.screen != Screen::Ready {
             self.login_page(ctx, &icons);
             return;
         }
-        if self.incoming.is_some() || self.in_call || self.dialing {
+        if self.incoming.is_some() || self.in_call || self.dialing || self.x.failed_until.is_some()
+        {
             self.call_screen(ctx, &icons);
             return;
         }
@@ -192,9 +231,29 @@ impl App {
                                 Page::Calls => self.missed(),
                                 _ => 0,
                             };
-                            if th::nav_item(ui, &icons, icon, &tr(label), self.page == page, badge)
-                                .clicked()
-                            {
+                            let r = th::nav_item(
+                                ui,
+                                &icons,
+                                icon,
+                                &tr(label),
+                                self.page == page,
+                                badge,
+                            );
+                            self.x.mark(
+                                match page {
+                                    Page::Dial => "nav_dial",
+                                    Page::Calls => "nav_calls",
+                                    Page::Sms => "nav_sms",
+                                    Page::Contacts => "nav_contacts",
+                                    Page::Settings => "nav_settings",
+                                    Page::More => "nav_more",
+                                },
+                                r.rect,
+                            );
+                            if r.clicked() {
+                                if page == Page::Settings {
+                                    self.x.sub = more::Sub::None;
+                                }
                                 self.page = page;
                                 if page == Page::Calls {
                                     self.calls_seen = records::unix_now();
@@ -220,7 +279,7 @@ impl App {
                     Page::Calls => self.calls_page(ui),
                     Page::Sms => self.sms_page(ui),
                     Page::Contacts => self.contacts_page(ui),
-                    Page::Settings => self.settings_page(ui),
+                    Page::Settings => self.settings_page2(ui),
                     Page::More => self.more_page(ui, &icons),
                 }
             });
@@ -241,6 +300,8 @@ impl App {
                     th::HEAD_R,
                     Dir::Horizontal,
                 );
+                // no system title bar: the header moves the window
+                self.header_drag(ui, r);
                 ui.allocate_new_ui(
                     egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(18.0, 0.0))),
                     |ui| {
@@ -258,6 +319,8 @@ impl App {
                                 Color32::from_white_alpha(190),
                             ));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                self.window_buttons(ui);
+                                ui.add_space(10.0);
                                 self.language_combo(ui);
                                 ui.add_space(6.0);
                                 let (label, dot) = if self.upgrade.is_some() {
@@ -285,6 +348,7 @@ impl App {
                                     Vec2::new(galley.size().x + 38.0, 32.0),
                                     egui::Sense::hover(),
                                 );
+                                self.x.mark("status", rect);
                                 ui.painter()
                                     .rect_filled(rect, 16.0, Color32::from_white_alpha(46));
                                 ui.painter().circle_filled(
@@ -376,11 +440,12 @@ impl App {
     // ------------------------------------------------------------ login
 
     fn login_page(&mut self, ctx: &egui::Context, icons: &Icons) {
+        let busy = self.screen == Screen::Registering;
         egui::CentralPanel::default().show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.add_space(26.0);
-                    ui.allocate_ui(Vec2::new(440.0f32.min(ui.available_width()), 0.0), |ui| {
+                    ui.add_space(22.0);
+                    ui.allocate_ui(Vec2::new(460.0f32.min(ui.available_width()), 0.0), |ui| {
                         th::card(ui, |ui| {
                             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                 ui.set_width(ui.available_width());
@@ -399,67 +464,132 @@ impl App {
                                     ));
                                 });
                                 ui.add_space(8.0);
-                                th::field(
-                                    ui,
-                                    &tr("分机号"),
-                                    &mut self.user,
-                                    false,
-                                    &tr("例如 1001"),
-                                );
-                                let r = th::field(ui, &tr("密码"), &mut self.pass, true, "");
-                                let enter =
-                                    r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                th::field(
-                                    ui,
-                                    &tr("服务器 host:port"),
-                                    &mut self.server,
-                                    false,
-                                    &tr("例如 192.168.1.100:5060"),
-                                );
-                                ui.columns(2, |c| {
-                                    th::field(
-                                        &mut c[0],
-                                        &tr("认证域"),
-                                        &mut self.domain,
-                                        false,
-                                        "",
+                                ui.add_enabled_ui(!busy, |ui| {
+                                    // address and port apart, like on the phone
+                                    ui.columns(2, |c| {
+                                        th::field(
+                                            &mut c[0],
+                                            &tr("服务器地址"),
+                                            &mut self.server,
+                                            false,
+                                            &tr("例如 192.168.1.100"),
+                                        );
+                                        th::field(
+                                            &mut c[1],
+                                            &tr("SIP 端口"),
+                                            &mut self.port,
+                                            false,
+                                            "5060",
+                                        );
+                                    });
+                                    ui.columns(2, |c| {
+                                        th::field(
+                                            &mut c[0],
+                                            &tr("分机号"),
+                                            &mut self.user,
+                                            false,
+                                            &tr("例如 1001"),
+                                        );
+                                        th::field(
+                                            &mut c[1],
+                                            &tr("认证域"),
+                                            &mut self.domain,
+                                            false,
+                                            "NexusLink",
+                                        );
+                                    });
+                                    let shown = self.x.show_pass;
+                                    ui.horizontal(|ui| {
+                                        ui.label(th::text(tr("密码"), 12.5, th::SECOND));
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .link(th::text(
+                                                        tr(if shown { "隐藏" } else { "显示" }),
+                                                        12.0,
+                                                        th::ACCENT,
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    self.x.show_pass = !shown;
+                                                }
+                                            },
+                                        );
+                                    });
+                                    let r = ui.add(
+                                        egui::TextEdit::singleline(&mut self.pass)
+                                            .password(!shown)
+                                            .margin(Vec2::new(12.0, 9.0))
+                                            .desired_width(f32::INFINITY),
                                     );
-                                    th::field(
-                                        &mut c[1],
-                                        &tr("本地端口"),
-                                        &mut self.local_port,
-                                        false,
-                                        "5080",
+                                    self.enter_pressed = r.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    ui.add_space(2.0);
+                                    if th::toggle(
+                                        ui,
+                                        &mut self.remember,
+                                        &tr("记住密码（加密保存，下次打开自动登录）"),
+                                    )
+                                    .changed()
+                                        && !self.remember
+                                    {
+                                        self.save_account();
+                                    }
+                                    th::toggle(
+                                        ui,
+                                        &mut self.secure,
+                                        &tr("音视频使用 SRTP 加密 · 传输协议 UDP"),
                                     );
                                 });
-                                ui.add_space(4.0);
-                                th::toggle(ui, &mut self.secure, &tr("音视频使用 SRTP 加密"));
-                                th::toggle(ui, &mut self.record, &tr("自动录制每次通话"));
                                 ui.add_space(8.0);
                                 let w = ui.available_width();
-                                if th::primary(
-                                    ui,
-                                    &tr("连接并注册"),
-                                    !self.user.trim().is_empty(),
-                                    w,
-                                )
-                                .clicked()
-                                    || enter
-                                {
-                                    self.connect();
+                                if busy {
+                                    th::primary(ui, &tr("正在注册…"), false, w);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(th::text(
+                                            tr("注册成功后才会进入软件"),
+                                            12.0,
+                                            th::SECOND,
+                                        ));
+                                        if th::soft(ui, &tr("取消"), th::LIGHT, th::SECOND)
+                                            .clicked()
+                                        {
+                                            self.sign_out();
+                                        }
+                                    });
+                                    ui.ctx().request_repaint_after(Duration::from_millis(200));
+                                } else {
+                                    let ready = !self.user.trim().is_empty()
+                                        && !self.server.trim().is_empty()
+                                        && !self.port.trim().is_empty();
+                                    if th::primary(ui, &tr("连接并注册"), ready, w).clicked()
+                                        || (self.enter_pressed && ready)
+                                    {
+                                        self.connect();
+                                    }
                                 }
-                                if !self.status.is_empty() {
+                                if !self.x.reg_error.is_empty() {
                                     ui.add_space(4.0);
                                     ui.vertical_centered(|ui| {
-                                        ui.label(th::text(&self.status, 12.5, th::SECOND))
+                                        ui.label(th::text(&self.x.reg_error, 13.0, th::RED))
                                     });
                                 }
+                                ui.add_space(4.0);
+                                ui.vertical_centered(|ui| {
+                                    if ui
+                                        .link(th::text(tr("使用条款与隐私说明"), 12.0, th::ACCENT))
+                                        .clicked()
+                                    {
+                                        self.open_terms_login = true;
+                                    }
+                                });
                             });
                         });
                     });
                     if let Some(u) = self.upgrade.clone() {
                         ui.add_space(12.0);
-                        ui.allocate_ui(Vec2::new(440.0f32.min(ui.available_width()), 0.0), |ui| {
+                        ui.allocate_ui(Vec2::new(460.0f32.min(ui.available_width()), 0.0), |ui| {
                             self.upgrade_card(ui, ctx, &u)
                         });
                     }
@@ -471,9 +601,10 @@ impl App {
     // ------------------------------------------------------------ 拨号
 
     fn dial_page(&mut self, ui: &mut egui::Ui, icons: &Icons) {
+        self.other_call_banner(ui);
         ui.horizontal_top(|ui| {
             let left = 380.0f32.min(ui.available_width());
-            ui.allocate_ui_with_layout(
+            let keypad = ui.allocate_ui_with_layout(
                 Vec2::new(left, ui.available_height()),
                 Layout::top_down(Align::Min),
                 |ui| {
@@ -546,6 +677,7 @@ impl App {
                                     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                                     if resp.clicked() {
                                         self.dial.push_str(digit);
+                                        self.key_tone(digit.chars().next().unwrap_or('0'));
                                     }
                                     if *digit == "0" && resp.secondary_clicked() {
                                         self.dial.push('+');
@@ -621,18 +753,70 @@ impl App {
                                 self.dial.clear();
                             }
                         });
-                        ui.vertical_centered(|ui| {
+                        ui.horizontal(|ui| {
                             ui.label(th::text(
                                 tr("右键 0 输入 +，回车直接呼叫"),
                                 11.5,
                                 th::SECOND,
-                            ))
+                            ));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                egui::ComboBox::from_id_salt("country")
+                                    .width(110.0)
+                                    .selected_text(tr("国际"))
+                                    .show_ui(ui, |ui| {
+                                        for (code, name) in crate::countries::ALL {
+                                            if ui
+                                                .selectable_label(
+                                                    false,
+                                                    format!(
+                                                        "+{code}  {}",
+                                                        crate::i18n::tr_dyn(name)
+                                                    ),
+                                                )
+                                                .clicked()
+                                            {
+                                                let rest =
+                                                    self.dial.trim_start_matches('+').to_string();
+                                                self.dial = format!("+{code}{rest}");
+                                            }
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text(tr("拨打国外号码：选择国家和地区"));
+                            });
                         });
                     });
                 },
             );
+            self.x.mark("keypad", keypad.response.rect);
             ui.add_space(14.0);
             ui.vertical(|ui| {
+                let typed = self.dial.trim().to_string();
+                if typed.len() >= 2 {
+                    let hits = crate::pinyin::find(&self.contacts, &typed);
+                    if !hits.is_empty() {
+                        th::card(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            th::title(ui, tr("匹配的联系人"));
+                            for (name, number) in hits.iter().take(6) {
+                                ui.horizontal(|ui| {
+                                    th::avatar(ui, name, 30.0);
+                                    ui.label(th::strong(name, 14.0, th::INK));
+                                    ui.label(th::text(number, 13.0, th::SECOND));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if self
+                                            .ib(ui, "ic_call_answer", th::GREEN, &tr("呼叫"))
+                                            .clicked()
+                                        {
+                                            self.place_call(number, false);
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                        ui.add_space(12.0);
+                    }
+                }
                 if self.conf_caps.is_some() {
                     self.conference_card(ui);
                     ui.add_space(12.0);
@@ -788,15 +972,59 @@ impl App {
                 ui.add_space(30.0);
                 return;
             }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.x.calls_search)
+                    .hint_text(th::hint(&tr("搜索姓名或号码")))
+                    .margin(Vec2::new(12.0, 8.0))
+                    .desired_width(f32::INFINITY),
+            );
+            ui.label(th::text(
+                tr("右键一条记录可删除或加入黑名单"),
+                11.5,
+                th::SECOND,
+            ));
+            let q = self.x.calls_search.trim().to_lowercase();
+            let mut remove: Option<(u64, String)> = None;
+            let mut block: Option<String> = None;
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let all: Vec<CallRec> = self.calls.iter().rev().cloned().collect();
+                    let all: Vec<CallRec> = self
+                        .calls
+                        .iter()
+                        .rev()
+                        .filter(|c| {
+                            q.is_empty()
+                                || c.peer.to_lowercase().contains(&q)
+                                || self
+                                    .name_of(&c.peer)
+                                    .map(|n| n.to_lowercase().contains(&q))
+                                    .unwrap_or(false)
+                        })
+                        .cloned()
+                        .collect();
                     for c in all {
-                        self.call_row(ui, &c, true);
+                        let r = ui.scope(|ui| self.call_row(ui, &c, true)).response;
+                        r.context_menu(|ui| {
+                            if ui.button(tr("删除这条记录")).clicked() {
+                                remove = Some((c.at, c.peer.clone()));
+                                ui.close_menu();
+                            }
+                            if !c.peer.contains('*') && ui.button(tr("加入黑名单")).clicked() {
+                                block = Some(c.peer.clone());
+                                ui.close_menu();
+                            }
+                        });
                         ui.add_space(2.0);
                     }
                 });
+            if let Some((at, peer)) = remove {
+                self.calls.retain(|c| !(c.at == at && c.peer == peer));
+                records::save_calls(&mut self.calls);
+            }
+            if let Some(n) = block {
+                self.blacklist(&n);
+            }
         });
     }
 
@@ -811,7 +1039,7 @@ impl App {
 
     fn sms_page(&mut self, ui: &mut egui::Ui) {
         // conversations, newest first
-        let mut peers: Vec<(String, u64)> = Vec::new();
+        let mut peers: Vec<(String, u64)> = Vec::new(); // (filtered by the search box below)
         for m in self.messages.iter().rev() {
             if !peers.iter().any(|(p, _)| *p == m.peer) {
                 peers.push((m.peer.clone(), m.at));
@@ -836,6 +1064,27 @@ impl App {
                     if peers.is_empty() {
                         ui.label(th::text(tr("还没有短信"), 13.0, th::SECOND));
                     }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.x.sms_search)
+                            .hint_text(th::hint(&tr("搜索号码、姓名或内容")))
+                            .margin(Vec2::new(10.0, 6.0))
+                            .desired_width(f32::INFINITY),
+                    );
+                    let q = self.x.sms_search.trim().to_lowercase();
+                    if !q.is_empty() {
+                        peers.retain(|(p, _)| {
+                            p.to_lowercase().contains(&q)
+                                || self
+                                    .name_of(p)
+                                    .map(|n| n.to_lowercase().contains(&q))
+                                    .unwrap_or(false)
+                                || self
+                                    .messages
+                                    .iter()
+                                    .any(|m| m.peer == *p && m.text.to_lowercase().contains(&q))
+                        });
+                    }
+                    let mut forget: Option<String> = None;
                     egui::ScrollArea::vertical()
                         .id_salt("peers")
                         .show(ui, |ui| {
@@ -904,8 +1153,21 @@ impl App {
                                     let p = p.clone();
                                     self.open_chat(&p);
                                 }
+                                resp.context_menu(|ui| {
+                                    if ui.button(tr("删除这个会话")).clicked() {
+                                        forget = Some(p.clone());
+                                        ui.close_menu();
+                                    }
+                                });
                             }
                         });
+                    if let Some(p) = forget {
+                        self.messages.retain(|m| m.peer != p);
+                        self.messages_dirty = true;
+                        if self.chat_peer == p {
+                            self.chat_peer.clear();
+                        }
+                    }
                 });
             });
             ui.add_space(12.0);
@@ -955,11 +1217,16 @@ impl App {
                     }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self
-                        .ib(ui, "ic_call_answer", th::GREEN, &tr("呼叫"))
-                        .clicked()
-                    {
-                        self.place_call(&peer, false);
+                    if peer != "missed-calls" {
+                        if self
+                            .ib(ui, "ic_call_answer", th::GREEN, &tr("呼叫"))
+                            .clicked()
+                        {
+                            self.place_call(&peer, false);
+                        }
+                        if th::soft(ui, &tr("加入黑名单"), th::LIGHT, th::SECOND).clicked() {
+                            self.blacklist(&peer);
+                        }
                     }
                 });
             });
@@ -982,6 +1249,15 @@ impl App {
                     }
                 });
         }
+        // the server's missed-call notices cannot be answered
+        if self.chat_peer == "missed-calls" {
+            ui.label(th::text(
+                tr("这是服务端发来的未接来电通知，不能回复。"),
+                12.0,
+                th::SECOND,
+            ));
+            return;
+        }
         // composer
         let rich = self.rich_enabled();
         if rich {
@@ -1002,16 +1278,31 @@ impl App {
                 }
             });
             if self.show_emoji {
-                ui.horizontal_wrapped(|ui| {
-                    for e in EMOJI {
-                        if ui
-                            .add(egui::Button::new(RichText::new(*e).size(18.0)).frame(false))
-                            .clicked()
-                        {
-                            self.sms_text.push_str(e);
-                        }
+                match self.x.emoji.clone() {
+                    Some(em) => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("emoji")
+                            .max_height(150.0)
+                            .show(ui, |ui| {
+                                em.picker(ui, &mut self.sms_text);
+                            });
                     }
-                });
+                    None => {
+                        ui.horizontal_wrapped(|ui| {
+                            for e in EMOJI {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new(*e).size(18.0))
+                                            .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    self.sms_text.push_str(e);
+                                }
+                            }
+                        });
+                    }
+                }
                 let favs: Vec<Fav> = self.favorites.clone();
                 if !favs.is_empty() {
                     ui.label(th::text(tr("收藏的表情（右键移除）"), 12.0, th::SECOND));
@@ -1040,6 +1331,7 @@ impl App {
                                     text: tr("[表情]"),
                                     file: None,
                                     read: true,
+                                    ..Default::default()
                                 });
                                 self.messages_dirty = true;
                             }
@@ -1058,6 +1350,14 @@ impl App {
                 tr("对方为外线或服务号码，仅支持文字短信。"),
                 12.0,
                 th::SECOND,
+            ));
+        }
+        let n = self.sms_text.chars().count();
+        if n > 70 {
+            ui.label(th::text(
+                format!("{n}/500 · {}{}{}", tr("按 "), n.div_ceil(67), tr(" 条计费")),
+                11.5,
+                if n > 500 { th::RED } else { th::SECOND },
             ));
         }
         ui.horizontal(|ui| {
@@ -1108,9 +1408,8 @@ impl App {
                 fg,
                 max,
             );
-            let inner_w = probe
-                .size()
-                .x
+            let pictures = self.x.emoji.as_ref().map(|e| e.count(&m.text)).unwrap_or(0) as f32;
+            let inner_w = (probe.size().x + pictures * 8.0)
                 .max(if m.file.is_some() { 190.0 } else { 40.0 })
                 .min(max);
             egui::Frame::none()
@@ -1176,7 +1475,12 @@ impl App {
                                 });
                             }
                         } else {
-                            ui.label(th::text(&m.text, 14.0, fg));
+                            match self.x.emoji.clone() {
+                                Some(em) => em.text(ui, &m.text, 14.0, fg),
+                                None => {
+                                    ui.label(th::text(&m.text, 14.0, fg));
+                                }
+                            }
                         }
                         ui.label(th::text(
                             records::when(m.at, now, &tr("昨天")),
@@ -1189,6 +1493,19 @@ impl App {
                         ));
                     });
                 });
+            if m.me && m.state == 1 {
+                ui.label(th::text(tr("发送中…"), 11.0, th::SECOND));
+            }
+            if m.me
+                && m.state == 2
+                && th::soft(ui, &tr("未送达 · 点击重新发送"), th::LIGHT, th::RED).clicked()
+            {
+                let (to, text) = (m.peer.clone(), m.text.clone());
+                if let Some(i) = self.messages.iter().position(|x| x == m) {
+                    self.messages.remove(i);
+                }
+                self.send_text(&to, &text);
+            }
         });
         ui.add_space(4.0);
     }
@@ -1335,8 +1652,35 @@ impl App {
                         });
                     });
             }
-            if !c.note.is_empty() {
-                ui.label(th::text(&c.note, 13.0, th::SECOND));
+            let rows = [
+                (tr("职位"), c.title.clone()),
+                (tr("邮箱"), c.email.clone()),
+                (tr("住址"), c.address.clone()),
+                (tr("博客"), c.blog.clone()),
+                (tr("生日"), c.birthday.clone()),
+                (tr("备注"), c.note.clone()),
+                (
+                    tr("来电铃声"),
+                    if c.ring.is_empty() {
+                        String::new()
+                    } else {
+                        crate::i18n::tr_dyn(&crate::tones::label(crate::tones::Kind::Ring, &c.ring))
+                    },
+                ),
+                (
+                    tr("等待音"),
+                    if c.wait.is_empty() {
+                        String::new()
+                    } else {
+                        crate::i18n::tr_dyn(&crate::tones::label(crate::tones::Kind::Wait, &c.wait))
+                    },
+                ),
+            ];
+            for (k, v) in rows.iter().filter(|(_, v)| !v.is_empty()) {
+                ui.horizontal(|ui| {
+                    ui.label(th::text(k, 12.5, th::SECOND));
+                    ui.label(th::text(v, 13.5, th::INK));
+                });
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -1385,8 +1729,39 @@ impl App {
         if th::soft(ui, &tr("＋ 添加号码"), th::LIGHT, th::ACCENT).clicked() {
             e.numbers.push(String::new());
         }
-        th::field(ui, &tr("公司"), &mut e.company, false, "");
+        ui.columns(2, |c| {
+            th::field(&mut c[0], &tr("公司"), &mut e.company, false, "");
+            th::field(&mut c[1], &tr("职位"), &mut e.title, false, "");
+        });
+        ui.columns(2, |c| {
+            th::field(&mut c[0], &tr("邮箱"), &mut e.email, false, "");
+            th::field(
+                &mut c[1],
+                &tr("生日"),
+                &mut e.birthday,
+                false,
+                &tr("例如 1990-01-31"),
+            );
+        });
+        th::field(ui, &tr("住址"), &mut e.address, false, "");
+        th::field(ui, &tr("博客"), &mut e.blog, false, "");
         th::field(ui, &tr("备注"), &mut e.note, false, "");
+        ui.columns(2, |c| {
+            Self::tone_combo(
+                &mut c[0],
+                &tr("来电铃声"),
+                crate::tones::Kind::Ring,
+                &mut e.ring,
+                true,
+            );
+            Self::tone_combo(
+                &mut c[1],
+                &tr("等待音"),
+                crate::tones::Kind::Wait,
+                &mut e.wait,
+                true,
+            );
+        });
         self.contact_edit = e;
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -1429,133 +1804,6 @@ impl App {
 
     // ------------------------------------------------------------ 设置
 
-    fn settings_page(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            th::card(ui, |ui| {
-                ui.set_width(ui.available_width());
-                th::title(ui, tr("账号"));
-                ui.horizontal(|ui| {
-                    th::avatar(ui, &self.own(), 44.0);
-                    ui.vertical(|ui| {
-                        ui.label(th::strong(
-                            format!("{} {}", tr("分机"), self.own()),
-                            15.0,
-                            th::INK,
-                        ));
-                        ui.label(th::text(
-                            format!("{} · {}", self.server, self.domain),
-                            12.5,
-                            th::SECOND,
-                        ));
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if th::soft(ui, &tr("退出登录"), th::LIGHT, th::RED).clicked() {
-                            self.sign_out();
-                        }
-                    });
-                });
-            });
-            ui.add_space(12.0);
-            th::card(ui, |ui| {
-                ui.set_width(ui.available_width());
-                th::title(ui, tr("通话"));
-                if th::toggle(ui, &mut self.record, &tr("自动录制每次通话")).changed() {
-                    self.save_account();
-                }
-                if th::toggle(
-                    ui,
-                    &mut self.secure,
-                    &tr("音视频使用 SRTP 加密（重新登录后生效）"),
-                )
-                .changed()
-                {
-                    self.save_account();
-                }
-                ui.horizontal(|ui| {
-                    ui.label(th::text(tr("录音保存在："), 12.5, th::SECOND));
-                    ui.label(th::text(
-                        crate::paths::sub("recordings").display().to_string(),
-                        12.5,
-                        th::INK,
-                    ));
-                });
-                if th::soft(ui, &tr("打开录音文件夹"), th::LIGHT, th::ACCENT).clicked() {
-                    open_folder(ui.ctx(), &crate::paths::sub("recordings"));
-                }
-            });
-            ui.add_space(12.0);
-            th::card(ui, |ui| {
-                ui.set_width(ui.available_width());
-                th::title(ui, tr("声音设备"));
-                let ins = self.in_devices.clone();
-                let outs = self.out_devices.clone();
-                egui::Grid::new("devices")
-                    .num_columns(2)
-                    .spacing([12.0, 10.0])
-                    .show(ui, |ui| {
-                        ui.label(tr("麦克风"));
-                        egui::ComboBox::from_id_salt("mic")
-                            .width(320.0)
-                            .selected_text(self.audio_in.clone().unwrap_or_else(|| tr("默认")))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.audio_in, None, tr("默认"));
-                                for d in &ins {
-                                    ui.selectable_value(&mut self.audio_in, Some(d.clone()), d);
-                                }
-                            });
-                        ui.end_row();
-                        ui.label(tr("扬声器"));
-                        egui::ComboBox::from_id_salt("spk")
-                            .width(320.0)
-                            .selected_text(self.audio_out.clone().unwrap_or_else(|| tr("默认")))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.audio_out, None, tr("默认"));
-                                for d in &outs {
-                                    ui.selectable_value(&mut self.audio_out, Some(d.clone()), d);
-                                }
-                            });
-                        ui.end_row();
-                    });
-                ui.horizontal(|ui| {
-                    if th::soft(ui, &tr("刷新设备列表"), th::LIGHT, th::ACCENT).clicked() {
-                        self.in_devices = crate::media::input_names();
-                        self.out_devices = crate::media::output_names();
-                    }
-                    if th::soft(ui, &tr("试听铃声"), th::LIGHT, th::ACCENT).clicked() {
-                        self.preview_ring = crate::media::Ringer::start(self.audio_out.as_deref())
-                            .map(|r| (r, std::time::Instant::now()));
-                    }
-                });
-                ui.label(th::text(tr("更改在下一次通话时生效。"), 12.0, th::SECOND));
-            });
-            ui.add_space(12.0);
-            th::card(ui, |ui| {
-                ui.set_width(ui.available_width());
-                th::title(ui, tr("语言 / Language"));
-                ui.horizontal_wrapped(|ui| {
-                    for (code, name) in crate::i18n::options() {
-                        let label = if code == "auto" {
-                            tr(name)
-                        } else {
-                            name.to_string()
-                        };
-                        let on = self.lang_pref == code;
-                        let clicked = if on {
-                            th::primary(ui, &label, true, 0.0).clicked()
-                        } else {
-                            th::soft(ui, &label, th::LIGHT, th::INK).clicked()
-                        };
-                        if clicked {
-                            self.lang_pref = code.to_string();
-                            crate::i18n::save_pref(code);
-                            crate::i18n::apply_pref(code);
-                        }
-                    }
-                });
-            });
-        });
-    }
-
     // ------------------------------------------------------------ 更多
 
     fn more_page(&mut self, ui: &mut egui::Ui, icons: &Icons) {
@@ -1586,6 +1834,22 @@ impl App {
                 }
             });
             ui.add_space(12.0);
+            self.update_card(ui);
+            ui.add_space(12.0);
+            th::card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                th::title(ui, tr("本机信息"));
+                ui.label(th::text(format!("{}{}", tr("设备编号："), self.x.prefs.instance), 12.5, th::SECOND));
+                ui.label(th::text(crate::i18n::tr_dyn(&self.x.loc.text()), 12.5, th::SECOND));
+                ui.horizontal(|ui| {
+                    if th::soft(ui, &tr("使用条款与隐私说明"), th::LIGHT, th::ACCENT).clicked() {
+                        self.open_terms();
+                    }
+                    if th::soft(ui, &tr("再看一遍引导"), th::LIGHT, th::ACCENT).clicked() {
+                        self.x.guide = Some(0);
+                    }
+                });
+            });            ui.add_space(12.0);
             th::card(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -1646,9 +1910,15 @@ impl App {
                     s = format!("{s} · {}", tr("已静音"));
                 }
                 s
+            } else if self.x.failed_until.is_some() && !self.dialing {
+                if self.x.failed_text.is_empty() { tr("未接通") } else { self.x.failed_text.clone() }
+            } else if self.x.ringback.is_some() {
+                tr("对方振铃…")
             } else {
                 tr("正在呼叫…")
             };
+            let line = if self.x.on_hold && self.in_call { format!("{line} · {}", tr("已保持")) } else { line };
+            let line = if self.x.recording && self.in_call { format!("{line} · {}", tr("录音中")) } else { line };
             let video_on = self.in_call && self.remote_tex.is_some();
             let mut inner = full.shrink2(Vec2::new(28.0, 22.0));
             // members on the right during a conference
@@ -1696,6 +1966,31 @@ impl App {
                         }
                     }
                 });
+                // in-call keypad (DTMF, like the phone's 拨号键)
+                if self.x.keypad && self.in_call {
+                    let pad = egui::Rect::from_center_size(egui::pos2(inner.center().x, inner.max.y - 270.0), Vec2::new(300.0, 250.0));
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(pad), |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.label(th::strong(if self.x.dtmf_typed.is_empty() { " ".to_string() } else { self.x.dtmf_typed.clone() }, 22.0, white));
+                            for row in KEYS.chunks(3) {
+                                ui.horizontal(|ui| {
+                                    for (digit, _) in row {
+                                        let b = egui::Button::new(th::strong(*digit, 20.0, white))
+                                            .fill(Color32::from_white_alpha(36))
+                                            .rounding(22.0)
+                                            .min_size(Vec2::new(92.0, 44.0));
+                                        if ui.add(b).clicked() {
+                                            let c = digit.chars().next().unwrap_or('0');
+                                            self.send(Command::Dtmf(c));
+                                            self.key_tone(c);
+                                            self.x.dtmf_typed.push(c);
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    });
+                }
                 // bottom controls
                 let bottom = egui::Rect::from_min_max(egui::pos2(inner.min.x, inner.max.y - (if self.show_add { 150.0 } else { 100.0 })), inner.max);
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(bottom), |ui| {
@@ -1736,7 +2031,12 @@ impl App {
                             if self.conference.as_ref().map(|c| c.owner == self.own()).unwrap_or(false) {
                                 buttons.push(("ic_call_people", tr("结束会议"), th::idle(), white, 9));
                             }
+                            buttons.push(("ic_call_keypad", tr("键盘"), if self.x.keypad { white } else { th::idle() }, if self.x.keypad { th::DARK } else { white }, 11));
+                            buttons.push(("ic_call_hold", tr(if self.x.on_hold { "取消保持" } else { "保持" }), if self.x.on_hold { white } else { th::idle() }, if self.x.on_hold { th::DARK } else { white }, 10));
+                            buttons.push(("ic_call_record", tr(if self.x.recording { "停止录音" } else { "录音" }), if self.x.recording { white } else { th::idle() }, if self.x.recording { th::RED } else { white }, 12));
                             buttons.push(("ic_call_hangup", tr("挂断"), th::CALL_RED, white, 1));
+                        } else if self.x.failed_until.is_some() && !self.dialing {
+                            buttons.push(("ic_call_hangup", tr("挂断"), th::CALL_RED, white, 13));
                         } else {
                             buttons.push(("ic_call_hangup", tr("取消"), th::CALL_RED, white, 1));
                         }
@@ -1779,7 +2079,7 @@ impl App {
             4 => {
                 self.muted = !self.muted;
                 if let Some(a) = &self.audio {
-                    a.set_muted(self.muted);
+                    a.set_muted(self.muted || self.x.on_hold);
                 }
             }
             5 => self.send(Command::AddVideo { video: 40002 }),
@@ -1792,6 +2092,25 @@ impl App {
             7 => self.send(Command::DropVideo),
             8 => self.show_add = !self.show_add,
             9 => self.conference_control(conf::end_body()),
+            10 => {
+                let on = !self.x.on_hold;
+                self.send(Command::Hold(on));
+            }
+            11 => {
+                self.x.keypad = !self.x.keypad;
+                self.x.dtmf_typed.clear();
+            }
+            12 => {
+                self.x.recording = !self.x.recording;
+                if let Some(a) = &self.audio {
+                    a.set_recording(self.x.recording);
+                }
+            }
+            13 => {
+                self.x.failed_until = None;
+                self.x.failed_prompt = None;
+                self.x.failed_text.clear();
+            }
             _ => {}
         }
     }
@@ -1884,7 +2203,7 @@ impl App {
 }
 
 /// Open a folder in the system file manager.
-fn open_folder(ctx: &egui::Context, p: &std::path::Path) {
+pub(super) fn open_folder(ctx: &egui::Context, p: &std::path::Path) {
     let url = if cfg!(windows) {
         format!("file:///{}", p.display().to_string().replace('\\', "/"))
     } else {

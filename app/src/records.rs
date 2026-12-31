@@ -51,29 +51,51 @@ pub fn unix_now() -> u64 {
 pub struct Account {
     pub user: String,
     pub domain: String,
-    pub server: String,
-    pub local_port: String,
+    /// Server address (IP or domain) and SIP port, kept apart like on the phone.
+    pub host: String,
+    pub port: String,
     pub secure: bool,
     pub record: bool,
+    /// "记住密码": the password, encrypted with vault.rs (never in plain text).
+    pub remember: bool,
+    pub pass_sealed: String,
 }
 
 pub fn load_account() -> Option<Account> {
     let v = read("account.json");
-    v.is_object().then(|| Account {
+    if !v.is_object() {
+        return None;
+    }
+    let (mut host, mut port) = (s(&v, "host"), s(&v, "port"));
+    if host.is_empty() {
+        // 0.8 and older: one "server" field with host:port
+        let old = s(&v, "server");
+        match old.rsplit_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !h.contains(':') => {
+                host = h.to_string();
+                port = p.to_string();
+            }
+            _ => host = old,
+        }
+    }
+    Some(Account {
         user: s(&v, "user"),
         domain: s(&v, "domain"),
-        server: s(&v, "server"),
-        local_port: s(&v, "local_port"),
+        host,
+        port,
         secure: b(&v, "secure"),
         record: b(&v, "record"),
+        remember: b(&v, "remember"),
+        pass_sealed: s(&v, "pass"),
     })
 }
 
 pub fn save_account(a: &Account) {
     write(
         "account.json",
-        &json!({"user": a.user, "domain": a.domain, "server": a.server, "local_port": a.local_port,
-                "secure": a.secure, "record": a.record}),
+        &json!({"user": a.user, "domain": a.domain, "host": a.host, "port": a.port,
+                "secure": a.secure, "record": a.record, "remember": a.remember,
+                "pass": if a.remember { a.pass_sealed.as_str() } else { "" }}),
     );
 }
 
@@ -88,11 +110,13 @@ pub struct CallRec {
     pub secs: u64, // talk time; 0 = not answered
     pub outcome: String,
     pub conference: String, // conference id, for "回到会议"
+    /// Answered or declined on another device of this extension: not a missed call.
+    pub elsewhere: bool,
 }
 
 impl CallRec {
     pub fn missed(&self) -> bool {
-        self.incoming && self.secs == 0
+        self.incoming && self.secs == 0 && !self.elsewhere
     }
 }
 
@@ -109,6 +133,7 @@ pub fn load_calls() -> Vec<CallRec> {
                     secs: n(v, "secs"),
                     outcome: s(v, "outcome"),
                     conference: s(v, "conference"),
+                    elsewhere: b(v, "elsewhere"),
                 })
                 .filter(|c| !c.peer.is_empty())
                 .collect()
@@ -124,14 +149,14 @@ pub fn save_calls(c: &mut Vec<CallRec>) {
     let arr: Vec<Value> = c
         .iter()
         .map(|r| json!({"peer": r.peer, "incoming": r.incoming, "video": r.video, "at": r.at, "secs": r.secs,
-                        "outcome": r.outcome, "conference": r.conference}))
+                        "outcome": r.outcome, "conference": r.conference, "elsewhere": r.elsewhere}))
         .collect();
     write("calls.json", &Value::Array(arr));
 }
 
 // ---------------------------------------------------------------- messages
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Msg {
     pub peer: String,
     pub me: bool,
@@ -140,6 +165,10 @@ pub struct Msg {
     /// A file message: (id, name, kind, size). The id is the server's file id.
     pub file: Option<(String, String, String, u64)>,
     pub read: bool,
+    /// Our own message: the app's id while it is on its way, "" once settled.
+    pub tag: String,
+    /// 0 = delivered (or received), 1 = sending, 2 = not delivered (red, can be resent).
+    pub state: u8,
 }
 
 pub fn load_messages() -> Vec<Msg> {
@@ -157,6 +186,12 @@ pub fn load_messages() -> Vec<Msg> {
                         .filter(|f| f.is_object())
                         .map(|f| (s(f, "id"), s(f, "name"), s(f, "kind"), n(f, "size"))),
                     read: v.get("read").and_then(|x| x.as_bool()).unwrap_or(true),
+                    tag: String::new(),
+                    // still "sending" when the app closed: it never got its answer
+                    state: match n(v, "state") {
+                        0 => 0,
+                        _ => 2,
+                    },
                 })
                 .filter(|m| !m.peer.is_empty())
                 .collect()
@@ -177,7 +212,7 @@ pub fn save_messages(m: &mut Vec<Msg>) {
                 .as_ref()
                 .map(|(id, name, kind, size)| json!({"id": id, "name": name, "kind": kind, "size": size}))
                 .unwrap_or(Value::Null);
-            json!({"peer": x.peer, "me": x.me, "at": x.at, "text": x.text, "file": file, "read": x.read})
+            json!({"peer": x.peer, "me": x.me, "at": x.at, "text": x.text, "file": file, "read": x.read, "state": x.state})
         })
         .collect();
     write("messages.json", &Value::Array(arr));
@@ -191,6 +226,15 @@ pub struct Contact {
     pub numbers: Vec<String>,
     pub company: String,
     pub note: String,
+    /// The rest of the phone's contact details.
+    pub title: String,
+    pub email: String,
+    pub address: String,
+    pub blog: String,
+    pub birthday: String,
+    /// Own ringtone and waiting tone ("" = the general setting), like on the phone.
+    pub ring: String,
+    pub wait: String,
 }
 
 pub fn load_contacts() -> Vec<Contact> {
@@ -211,6 +255,13 @@ pub fn load_contacts() -> Vec<Contact> {
                         .unwrap_or_default(),
                     company: s(v, "company"),
                     note: s(v, "note"),
+                    title: s(v, "title"),
+                    email: s(v, "email"),
+                    address: s(v, "address"),
+                    blog: s(v, "blog"),
+                    birthday: s(v, "birthday"),
+                    ring: s(v, "ring"),
+                    wait: s(v, "wait"),
                 })
                 .filter(|c| !c.name.is_empty())
                 .collect()
@@ -221,11 +272,27 @@ pub fn load_contacts() -> Vec<Contact> {
 pub fn save_contacts(c: &[Contact]) {
     let arr: Vec<Value> = c
         .iter()
-        .map(
-            |x| json!({"name": x.name, "numbers": x.numbers, "company": x.company, "note": x.note}),
-        )
+        .map(|x| {
+            json!({"name": x.name, "numbers": x.numbers, "company": x.company, "note": x.note,
+                       "title": x.title, "email": x.email, "address": x.address, "blog": x.blog,
+                       "birthday": x.birthday, "ring": x.ring, "wait": x.wait})
+        })
         .collect();
     write("contacts.json", &Value::Array(arr));
+}
+
+/// "20261230153000" in local time, for recording file names.
+pub fn stamp(at: u64) -> String {
+    let off = local_offset();
+    let t = at as i64 + off;
+    let (y, m, d) = civil(t.div_euclid(86_400));
+    let s = t.rem_euclid(86_400);
+    format!(
+        "{y:04}{m:02}{d:02}{:02}{:02}{:02}",
+        s / 3600,
+        s % 3600 / 60,
+        s % 60
+    )
 }
 
 /// "12:05" today, "昨天 12:05", "12/28 12:05" this year, "2025/12/28" otherwise (local time).
@@ -343,9 +410,15 @@ mod tests {
             secs: 0,
             outcome: "x".into(),
             conference: String::new(),
+            elsewhere: true,
         }];
         save_calls(&mut calls);
         assert_eq!(load_calls(), calls);
+        assert!(
+            !calls[0].missed(),
+            "answered on another device is not missed"
+        );
+        calls[0].elsewhere = false;
         assert!(calls[0].missed());
         let mut msgs = vec![Msg {
             peer: "1202".into(),
@@ -354,6 +427,7 @@ mod tests {
             text: "hi".into(),
             file: Some(("f1".into(), "a.jpg".into(), "image".into(), 9)),
             read: false,
+            ..Default::default()
         }];
         save_messages(&mut msgs);
         assert_eq!(load_messages(), msgs);
@@ -366,7 +440,8 @@ mod tests {
         assert_eq!(load_contacts(), c);
         let a = Account {
             user: "1201".into(),
-            server: "h:5060".into(),
+            host: "h".into(),
+            port: "5060".into(),
             ..Default::default()
         };
         save_account(&a);

@@ -17,6 +17,8 @@ use crate::files::FileClient;
 use crate::i18n::tr;
 use crate::records::{self, CallRec, Contact, Msg};
 
+#[path = "more.rs"]
+mod more;
 #[path = "ui.rs"]
 mod ui;
 use crate::media::{AudioCall, Keys};
@@ -242,10 +244,16 @@ struct App {
     user: String,
     pass: String,
     domain: String,
+    /// Server address (IP or domain) and SIP port: two fields, like on the phone.
     server: String,
-    local_port: String,
+    port: String,
     secure: bool,
     record: bool,
+    remember: bool,
+    enter_pressed: bool,
+    open_terms_login: bool,
+    /// Everything added for parity with the phone (more.rs).
+    x: more::Extra,
     // runtime
     worker: Option<(Sender<Command>, Receiver<Event>)>,
     log: Vec<String>,
@@ -314,15 +322,15 @@ struct App {
     contact_search: String,
     editing: bool,
     show_add: bool,
-    ringer: Option<crate::media::Ringer>,
-    preview_ring: Option<(crate::media::Ringer, std::time::Instant)>,
+    ringer: Option<crate::tones::Player>,
+    preview_ring: Option<(crate::tones::Player, std::time::Instant)>,
 }
 
 impl Default for App {
     fn default() -> Self {
         let (account, server) = crate::account_from_env()
             .map(|(a, s)| (Some(a), s.to_string()))
-            .unwrap_or((None, "192.168.1.9:5060".to_string()));
+            .unwrap_or((None, String::new()));
         let a = account.unwrap_or(Account {
             user: String::new(),
             pass: String::new(),
@@ -330,18 +338,26 @@ impl Default for App {
             server_host: String::new(),
             server_port: 5060,
             local_host: "0.0.0.0".into(),
-            local_port: 5080,
+            local_port: 0,
             secure: false,
         });
+        let (host, port) = match server.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.to_string()),
+            None => (server.clone(), "5060".to_string()),
+        };
         App {
             screen: Screen::Login,
             user: a.user,
             pass: a.pass,
             domain: a.domain,
-            server,
-            local_port: a.local_port.to_string(),
+            server: host,
+            port,
             secure: a.secure,
             record: false,
+            remember: false,
+            enter_pressed: false,
+            open_terms_login: false,
+            x: more::Extra::default(),
             worker: None,
             log: Vec::new(),
             dial: String::new(),
@@ -420,14 +436,18 @@ impl App {
             if !a.domain.is_empty() {
                 self.domain = a.domain;
             }
-            if !a.server.is_empty() {
-                self.server = a.server;
+            if !a.host.is_empty() {
+                self.server = a.host;
             }
-            if !a.local_port.is_empty() {
-                self.local_port = a.local_port;
+            if !a.port.is_empty() {
+                self.port = a.port;
             }
             self.secure = a.secure;
             self.record = a.record;
+            self.remember = a.remember;
+            if a.remember {
+                self.pass = crate::vault::open("sip-password", &a.pass_sealed);
+            }
         }
         self
     }
@@ -436,10 +456,16 @@ impl App {
         records::save_account(&records::Account {
             user: self.user.trim().to_string(),
             domain: self.domain.trim().to_string(),
-            server: self.server.trim().to_string(),
-            local_port: self.local_port.trim().to_string(),
+            host: self.server.trim().to_string(),
+            port: self.port.trim().to_string(),
             secure: self.secure,
             record: self.record,
+            remember: self.remember,
+            pass_sealed: if self.remember {
+                crate::vault::seal("sip-password", &self.pass)
+            } else {
+                String::new()
+            },
         });
     }
 
@@ -452,12 +478,27 @@ impl App {
 
     fn connect(&mut self) {
         use std::net::ToSocketAddrs;
-        let Some(addr) = self
-            .server
+        // a new sign-in (new Call-ID): forget what the last one was told
+        self.x.other_call = None;
+        self.x.signout_after_call = None;
+        let host = self.server.trim().trim_start_matches("sip:").to_string();
+        let Ok(port) = self.port.trim().parse::<u16>() else {
+            self.x.reg_error = tr("SIP 端口应为 1–65535 的数字");
+            return;
+        };
+        if host.is_empty() || port == 0 {
+            self.x.reg_error = tr("请填写服务器地址和端口");
+            return;
+        }
+        let Some(addr) = (host.as_str(), port)
             .to_socket_addrs()
             .ok()
-            .and_then(|mut a| a.next())
+            .and_then(|mut a| {
+                a.find(|x| x.is_ipv4())
+                    .or_else(|| (host.as_str(), port).to_socket_addrs().ok()?.next())
+            })
         else {
+            self.x.reg_error = tr("找不到这个服务器地址，请检查");
             self.note(tr("服务器地址无效"));
             return;
         };
@@ -467,17 +508,21 @@ impl App {
             domain: self.domain.trim().to_string(),
             server_host: addr.ip().to_string(),
             server_port: addr.port(),
-            local_host: "0.0.0.0".into(),
-            local_port: self.local_port.trim().parse().unwrap_or(5080),
+            local_host: "0.0.0.0".into(), // the worker fills in the address that routes to the server
+            local_port: 0,                // any free port, like the phone
             secure: self.secure,
         };
         self.save_account();
-        self.send(Command::Quit); // a previous worker frees its port first
+        self.send(Command::Quit); // a previous worker signs out first
         self.worker = None;
         self.upgrade = None;
-        match udp::spawn(account, addr) {
+        self.x.reg_error.clear();
+        self.x.device_limit = None;
+        let setup = self.worker_setup();
+        match udp::spawn(account, addr, setup) {
             Ok(w) => {
                 self.worker = Some(w);
+                self.x.sent_location = self.x.loc.report(); // already in the first REGISTER
                 self.screen = Screen::Registering;
                 self.status = tr("正在注册…");
                 self.note(tr("已发送注册请求"));
@@ -493,6 +538,9 @@ impl App {
     /// Everything that ends a call locally or remotely: media down, state cleared.
     fn end_call(&mut self, reason: String) {
         self.ringer = None;
+        self.x.ringback = None;
+        self.x.on_hold = false;
+        self.x.keypad = false;
         if (self.in_call || self.dialing || self.incoming.is_some()) && !self.call_peer.is_empty() {
             self.calls.push(CallRec {
                 peer: self.call_peer.clone(),
@@ -513,6 +561,7 @@ impl App {
                     .as_ref()
                     .map(|c| c.id.clone())
                     .unwrap_or_default(),
+                elsewhere: std::mem::take(&mut self.x.elsewhere),
             });
             records::save_calls(&mut self.calls);
         }
@@ -524,6 +573,37 @@ impl App {
         self.in_call = false;
         self.incoming = None;
         self.audio = None; // drops AudioCall -> stops streams and threads
+        if let Some(t) = self.x.signout_after_call.take() {
+            // signed out by the server during the call: leave now that it is over
+            self.more_event(Event::DeviceLimit(t));
+        }
+        if let Some(dir) = self.x.rec_dir.take() {
+            // one file with both sides, named like the phone's: 年月日时分秒-主叫-被叫
+            let (caller, callee) = if self.call_incoming {
+                (self.call_peer.clone(), self.own())
+            } else {
+                (self.own(), self.call_peer.clone())
+            };
+            let safe = |s: &str| {
+                s.chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '+' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect::<String>()
+            };
+            let name = format!(
+                "{}-{}-{}.wav",
+                records::stamp(self.call_at.max(1)),
+                safe(&caller),
+                safe(&callee)
+            );
+            crate::media::finish_recording(dir, crate::paths::sub("recordings").join(name));
+        }
+        self.x.recording = false;
         self.video = None;
         self.audio_remote = None;
         self.video_remote = None;
@@ -580,6 +660,9 @@ impl App {
             }
         }
         let target = list.join("*");
+        if !self.may_dial(&target) {
+            return;
+        }
         self.begin_outgoing(&target, video);
         self.conf_input.clear();
         self.send(Command::DialConference {
@@ -757,6 +840,7 @@ impl App {
                         let _ = tx.send(Command::SendFile {
                             target: peer.clone(),
                             id: info.id,
+                            tag: String::new(),
                         });
                     }
                     log.lock().unwrap().push(format!(
@@ -881,6 +965,7 @@ impl App {
                 let _ = tx.send(Command::SendFile {
                     target: peer.clone(),
                     id: send_id,
+                    tag: String::new(),
                 });
             }
             log.lock()
@@ -932,11 +1017,15 @@ impl App {
                 Event::Registered { files, conference } => {
                     self.conf_caps = conference;
                     self.upgrade = None;
-                    self.screen = Screen::Ready;
+                    self.x.reg_error.clear();
+                    if self.screen != Screen::Ready {
+                        self.screen = Screen::Ready;
+                        self.on_signed_in();
+                    }
                     self.status = tr("已注册");
                     self.note(tr("注册成功"));
                     // Discover the file service; its base URL uses the SIP server host.
-                    let host = self.server.split(':').next().unwrap_or("").to_string();
+                    let host = self.server.trim().to_string();
                     self.file_base = files.map(|f| f.base_url(&host));
                     self.checked_peer.clear();
                     *self.peer_ok.lock().unwrap() = None;
@@ -947,17 +1036,18 @@ impl App {
                     });
                 }
                 Event::RegisterFailed(c) => {
-                    self.status = format!("{}{c}", tr("注册失败 "));
-                    self.note(format!("{}{c}", tr("注册失败 ")));
+                    self.register_failed(c);
                 }
                 Event::Ringing => {
                     self.status = tr("对方振铃…");
                     self.note(tr("对方振铃"));
+                    self.start_ringback();
                 }
                 Event::Connected { audio, video } => {
                     self.in_call = true;
                     self.dialing = false;
                     self.ringer = None;
+                    self.x.ringback = None;
                     self.incoming = None;
                     self.call_started
                         .get_or_insert_with(std::time::Instant::now);
@@ -986,16 +1076,11 @@ impl App {
                             .unwrap_or_default()
                     );
                     self.note(self.status.clone());
-                    let rec_dir = if self.record {
-                        Some(
-                            crate::paths::sub("recordings")
-                                .join(now_stamp().to_string())
-                                .to_string_lossy()
-                                .to_string(),
-                        )
-                    } else {
-                        None
-                    };
+                    // every call can be recorded (automatically, or with the call screen's button)
+                    let dir = self.x.rec_dir.get_or_insert_with(|| {
+                        crate::paths::sub("recordings").join(format!(".call-{}", now_stamp()))
+                    });
+                    let rec_dir = Some(dir.to_string_lossy().to_string());
                     // Only (re)start audio when the endpoint changed; a mid-call re-INVITE keeps audio running
                     // (restarting would fail to rebind the local port and would blip the call).
                     let audio_remote = format!("{}:{}", audio.remote.host, audio.remote.port)
@@ -1007,18 +1092,26 @@ impl App {
                             match AudioCall::start(
                                 40000,
                                 remote,
-                                8,
+                                audio.pt,
                                 keys_of(&audio),
                                 rec_dir,
                                 self.audio_in.clone(),
                                 self.audio_out.clone(),
                             ) {
-                                Ok(a) => self.audio = Some(a),
+                                Ok(a) => {
+                                    a.set_recording(self.record || self.x.recording);
+                                    self.x.recording = self.record || self.x.recording;
+                                    self.audio = Some(a);
+                                }
                                 Err(e) => self.note(format!("{}{e}", tr("音频启动失败："))),
                             }
                         }
                         self.audio_remote = audio_remote;
                     }
+                    if let Some(a) = &self.audio {
+                        a.set_muted(self.muted || !audio.send);
+                    }
+                    self.x.dtmf_pt = audio.dtmf_pt;
                     match &video {
                         Some(v) => {
                             let vep = format!("{}:{}", v.remote.host, v.remote.port).parse().ok();
@@ -1065,6 +1158,19 @@ impl App {
                 }
                 Event::ConferenceRefused(t) => self.note(crate::i18n::tr_dyn(&t)),
                 Event::Incoming { from, video } => {
+                    if self.in_devices.is_empty()
+                        && crate::media::input_names().is_empty()
+                        && std::env::var_os("LINEFACET_ALLOW_NO_MIC").is_none()
+                    {
+                        // no microphone: tell the server why (doc 远程留言访问 §10), do not ring
+                        self.send(Command::Reject {
+                            code: 480,
+                            reason: "Temporarily Unavailable".into(),
+                            note: "permission".into(),
+                        });
+                        self.note(format!("{}{from}", tr("没有麦克风，已拒接来电 ")));
+                        continue;
+                    }
                     self.call_peer = from.clone();
                     self.call_incoming = true;
                     self.call_video = video;
@@ -1072,8 +1178,15 @@ impl App {
                     self.call_started = None;
                     self.muted = false;
                     if self.ringer.is_none() {
-                        self.ringer = crate::media::Ringer::start(self.audio_out.as_deref());
+                        let ring = self.ring_for(&from);
+                        self.ringer = crate::tones::Player::tone(
+                            self.audio_out.as_deref(),
+                            crate::tones::Kind::Ring,
+                            &ring,
+                            true,
+                        );
                     }
+                    self.x.notify_call(&from, video);
                     self.note(format!(
                         "{}{from}{}",
                         tr("来电："),
@@ -1087,19 +1200,49 @@ impl App {
                 }
                 Event::Ended(r) => {
                     let r = crate::i18n::tr_dyn(&r);
+                    if self.x.failed_prompt.is_some() && (self.dialing || self.in_call) {
+                        // keep the call screen with the reason while the prompt speaks
+                        self.x.failed_text = r.clone();
+                    }
                     self.end_call(r);
                 }
-                Event::Sms { from, text } => {
-                    self.note(format!("{}{from}: {text}", tr("短信 ")));
-                    let read = self.page == Page::Sms && self.chat_peer == from;
-                    self.messages.push(Msg {
-                        peer: from,
-                        me: false,
-                        at: records::unix_now(),
-                        text,
-                        file: None,
-                        read,
-                    });
+                Event::Sms {
+                    from,
+                    text,
+                    outgoing,
+                    at,
+                    id,
+                } => {
+                    // every device gets each message; a late or repeated delivery keeps its From + Call-ID
+                    if !self.seen_msgs.insert(id) {
+                        continue;
+                    }
+                    let read = outgoing || (self.page == Page::Sms && self.chat_peer == from);
+                    if !outgoing {
+                        // a copy of what another of our devices sent: shown as sent, no notice or tone
+                        self.note(format!("{}{from}: {text}", tr("短信 ")));
+                        self.sms_arrived(&from, &text);
+                    }
+                    let at = at.unwrap_or_else(records::unix_now);
+                    // shown in the order they were sent (X-LineFacet-Time), not the order they arrived
+                    let pos = self
+                        .messages
+                        .iter()
+                        .rposition(|m| m.at <= at)
+                        .map(|i| i + 1)
+                        .unwrap_or(0);
+                    self.messages.insert(
+                        pos,
+                        Msg {
+                            peer: from,
+                            me: outgoing,
+                            at,
+                            text,
+                            file: None,
+                            read,
+                            ..Default::default()
+                        },
+                    );
                     self.messages_dirty = true;
                 }
                 Event::File {
@@ -1130,6 +1273,7 @@ impl App {
                                 info.size,
                             )),
                             read,
+                            ..Default::default()
                         });
                         self.messages_dirty = true;
                         self.received.push((from, info));
@@ -1138,12 +1282,21 @@ impl App {
                         }
                     }
                 }
+                other => self.more_event(other),
             }
         }
     }
 }
 
 impl eframe::App for App {
+    /// Quitting: sign out first, so calls stop coming to this computer at once (not after the binding expires).
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.worker.is_some() {
+            self.send(Command::Quit);
+            std::thread::sleep(Duration::from_millis(700));
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
         if let Some((at, target, video)) = self.pending_conf.clone() {
@@ -1180,7 +1333,9 @@ impl eframe::App for App {
         } else if self.preview_ring.is_some() {
             ctx.request_repaint_after(Duration::from_millis(300));
         }
+        self.frame_extras(ctx);
         self.ui(ctx);
+        self.guide_overlay(ctx);
 
         // Event-driven wake: poll the worker a few times a second while connected (keeps idle CPU low).
         if self.worker.is_some() {
@@ -1219,13 +1374,19 @@ fn update_tex(
 }
 
 pub fn run() {
+    // one LineFacet per user: a second start brings the running one to the front instead
+    let Some(guard) = crate::instance::claim() else {
+        return;
+    };
     crate::i18n::init();
     // The version is the workspace version, which the release workflow sets from its input before building.
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("LineFacet {}", env!("CARGO_PKG_VERSION")))
         .with_app_id("linefacet")
         .with_inner_size([1120.0, 740.0])
-        .with_min_inner_size([860.0, 600.0]);
+        .with_min_inner_size([860.0, 600.0])
+        // like the server's window: no system frame, the gradient header is the title bar
+        .with_decorations(false);
     if let Some(icon) = crate::theme::window_icon() {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
     }
@@ -1244,6 +1405,7 @@ pub fn run() {
             crate::theme::install_style(&cc.egui_ctx);
             let mut app = App::default();
             app.fonts_ok = fonts_ok;
+            app.x.raise = Some(guard.raise.clone());
             if !fonts_ok {
                 app.note("No CJK font found / 没有找到中文字体");
             }

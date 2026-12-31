@@ -10,6 +10,7 @@ use linefacet_engine::call::Account;
 use linefacet_engine::transport::{Driver, Event, PacketSink};
 
 /// Commands from the UI to the worker.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub enum Command {
     Dial {
         target: String,
@@ -19,19 +20,30 @@ pub enum Command {
         video: Option<u16>,
     },
     Decline,
+    /// Refuse the ringing call with a reason the server records (603 + "blacklist", 486 + "busy"…).
+    Reject {
+        code: u16,
+        reason: String,
+        note: String,
+    },
     Hangup,
+    /// `tag` is the app's own id for this message; it comes back in `Event::MessageResult`.
     Sms {
         target: String,
         text: String,
+        tag: String,
     },
     SendFile {
         target: String,
         id: String,
+        tag: String,
     },
     AddVideo {
         video: u16,
     },
     DropVideo,
+    Hold(bool),
+    Dtmf(char),
     /// Start a conference: target `1202*1203*…` (extensions only, checked by the caller).
     DialConference {
         target: String,
@@ -42,8 +54,15 @@ pub enum Command {
         id: String,
         body: String,
     },
+    /// Extra INVITE headers (location), the same Android sends.
+    InviteHeaders(Vec<(String, String)>),
+    /// Extra REGISTER headers (device report, location); sent with the next REGISTER.
+    RegisterHeaders(Vec<(String, String)>),
+    /// The user's blocking rules (contacts filled in).
+    Rules(linefacet_engine::block::Rules),
     /// Register again now (the user pressed retry after a version refusal).
     Register,
+    /// Sign out: unregister (so calls stop coming here), then end the worker.
     Quit,
 }
 
@@ -88,15 +107,44 @@ impl PacketSink for UdpSink {
     }
 }
 
-/// Spawn the transport worker. Returns a command sender and an event receiver.
+/// The address the server can reach us on: the source address the OS picks for the route to the server.
+/// (Never 0.0.0.0 — that went into Contact and SDP before and made calls one-way or fail.)
+fn route_to(server: SocketAddr, sock: &UdpSocket) -> String {
+    match sock.local_addr() {
+        Ok(a) if !a.ip().is_unspecified() => a.ip().to_string(),
+        _ => UdpSocket::bind("0.0.0.0:0")
+            .and_then(|p| {
+                p.connect(server)?;
+                p.local_addr()
+            })
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|_| "127.0.0.1".into()),
+    }
+}
+
+/// What the worker needs before its first REGISTER.
+#[derive(Default, Clone)]
+pub struct Setup {
+    /// This installation's random id (made at first start; sent as `id=` in `X-Device-Info`).
+    pub instance: String,
+    pub register_headers: Vec<(String, String)>,
+    pub invite_headers: Vec<(String, String)>,
+    pub rules: linefacet_engine::block::Rules,
+}
+
+/// Spawn the transport worker. `account.local_port` 0 = any free port (the default). Returns a command
+/// sender and an event receiver; dropping the sender also signs out and ends the worker.
 pub fn spawn(
-    account: Account,
+    mut account: Account,
     server: SocketAddr,
+    setup: Setup,
 ) -> std::io::Result<(Sender<Command>, Receiver<Event>)> {
     let bind: SocketAddr = format!("0.0.0.0:{}", account.local_port).parse().unwrap();
     let sock = UdpSocket::bind(bind).or_else(|_| UdpSocket::bind("0.0.0.0:0"))?;
     sock.connect(server)?;
-    sock.set_read_timeout(Some(Duration::from_millis(200)))?;
+    sock.set_read_timeout(Some(Duration::from_millis(100)))?;
+    account.local_host = route_to(server, &sock);
+    account.local_port = sock.local_addr()?.port();
     let sink = UdpSink {
         sock: sock.try_clone()?,
     };
@@ -109,39 +157,92 @@ pub fn spawn(
         let mut d = Driver::new(account, sink);
         d.set_accept_video_port(Some(40002)); // accept a peer's mid-call add-video on our fixed video port
         d.set_device_info(&device_info());
+        d.set_instance(&setup.instance);
+        d.set_register_headers(setup.register_headers);
+        d.set_invite_headers(setup.invite_headers);
+        d.set_rules(setup.rules);
         d.register(now());
-        // Large enough for a conference member list (tens of members) in one datagram.
-        let mut buf = vec![0u8; 65535];
+        // app tags of the messages in flight, by SIP id
+        let mut tags: std::collections::HashMap<String, String> = Default::default();
+        let mut buf = vec![0u8; 65535]; // a conference member list can be large
+        let deliver = |events: Vec<Event>, tags: &mut std::collections::HashMap<String, String>| {
+            for e in events {
+                let e = match e {
+                    Event::MessageResult { id, code } => match tags.remove(&id) {
+                        Some(tag) => Event::MessageResult { id: tag, code },
+                        None => continue,
+                    },
+                    other => other,
+                };
+                if etx.send(e).is_err() {
+                    return false;
+                }
+            }
+            true
+        };
+        let mut quitting: Option<u64> = None;
         loop {
             loop {
                 let cmd = match crx.try_recv() {
                     Ok(c) => c,
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                    // The app dropped the worker (re-login, back to the login screen): end the thread and free
-                    // the SIP port instead of spinning on a dead channel.
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    // The app dropped the worker (re-login, back to the login screen): sign out and end.
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => Command::Quit,
                 };
                 match cmd {
                     Command::Dial { target, video } => d.dial(&target, video),
                     Command::Answer { video } => d.answer(video),
                     Command::Decline => d.decline(),
+                    Command::Reject { code, reason, note } => d.reject(code, &reason, &note),
                     Command::Hangup => d.hangup(),
-                    Command::Sms { target, text } => d.sms(&target, &text),
-                    Command::SendFile { target, id } => d.send_file(&target, &id),
+                    Command::Sms { target, text, tag } => {
+                        let id = d.sms(&target, &text);
+                        tags.insert(id, tag);
+                    }
+                    Command::SendFile { target, id, tag } => {
+                        let mid = d.send_file(&target, &id);
+                        tags.insert(mid, tag);
+                    }
                     Command::AddVideo { video } => d.add_video(video),
                     Command::DropVideo => d.drop_video(),
+                    Command::Hold(on) => d.hold(on),
+                    Command::Dtmf(c) => d.dtmf(c),
                     Command::DialConference { target, video } => d.dial_conference(&target, video),
                     Command::Conference { id, body } => d.conference_control(&id, &body),
+                    Command::InviteHeaders(h) => d.set_invite_headers(h),
+                    Command::RegisterHeaders(h) => d.set_register_headers(h),
+                    Command::Rules(r) => d.set_rules(r),
                     Command::Register => d.register(now()),
-                    Command::Quit => return,
+                    Command::Quit => {
+                        if quitting.is_none() {
+                            d.hangup();
+                            d.unregister();
+                            quitting = Some(now() + 1500);
+                        }
+                    }
+                }
+                if tags.len() > 512 {
+                    tags.clear();
+                }
+                let ev = d.take_events();
+                if !deliver(ev, &mut tags) && quitting.is_none() {
+                    d.hangup();
+                    d.unregister();
+                    quitting = Some(now() + 1500);
+                }
+                if quitting.is_some() {
+                    break;
                 }
             }
             match sock.recv(&mut buf) {
                 Ok(n) => {
-                    for e in d.on_packet(&buf[..n]) {
-                        if etx.send(e).is_err() {
+                    let ev = d.on_packet(&buf[..n]);
+                    if quitting.is_some() {
+                        if ev.iter().any(|e| matches!(e, Event::Unregistered)) {
                             return;
                         }
+                    } else if !deliver(ev, &mut tags) {
+                        quitting = Some(now() + 1500);
                     }
                 }
                 Err(ref e)
@@ -149,7 +250,16 @@ pub fn spawn(
                         || e.kind() == std::io::ErrorKind::TimedOut => {}
                 Err(_) => {}
             }
-            d.tick(now());
+            let ev = d.tick(now());
+            match quitting {
+                Some(at) if now() >= at || ev.iter().any(|e| matches!(e, Event::Unregistered)) => {
+                    return
+                }
+                Some(_) => {}
+                None => {
+                    deliver(ev, &mut tags);
+                }
+            }
         }
     });
     Ok((ctx, erx))

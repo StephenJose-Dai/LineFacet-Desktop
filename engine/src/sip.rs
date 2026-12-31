@@ -51,6 +51,23 @@ impl Message {
             .map(|(_, v)| v.as_str())
     }
 
+    /// Every value of a header that may repeat (Via, Record-Route), in order; comma lists are split.
+    pub fn header_all(&self, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for (k, v) in &self.headers {
+            if k.eq_ignore_ascii_case(name) || (name.eq_ignore_ascii_case("Via") && k == "v") {
+                out.extend(split_list(v));
+            }
+        }
+        out
+    }
+
+    /// Drop every header with this name.
+    pub fn remove(&mut self, name: &str) -> &mut Self {
+        self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+        self
+    }
+
     pub fn set(&mut self, name: &str, value: &str) -> &mut Self {
         self.headers.push((name.to_string(), value.to_string()));
         self
@@ -110,6 +127,32 @@ impl Message {
         bytes.extend_from_slice(&self.body);
         bytes
     }
+}
+
+/// Split a header value on top-level commas (not inside <…> or "…").
+fn split_list(v: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let (mut depth, mut quote, mut cur) = (0i32, false, String::new());
+    for c in v.chars() {
+        match c {
+            '"' => quote = !quote,
+            '<' if !quote => depth += 1,
+            '>' if !quote => depth -= 1,
+            ',' if !quote && depth <= 0 => {
+                if !cur.trim().is_empty() {
+                    out.push(cur.trim().to_string());
+                }
+                cur.clear();
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
 }
 
 fn md5_hex(parts: &[&str]) -> String {

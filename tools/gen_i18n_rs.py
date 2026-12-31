@@ -18,7 +18,9 @@ def esc(s):
     return s.replace('\\','\\\\').replace('\n','\\n').replace('\t','\\t').replace('\r','\\r')
 
 keys=[]; seen=set()
-for dp,_,fs in os.walk(ROOT):
+ROOTS=[ROOT]+[r for r in ['engine/src'] if os.path.isdir(r) and os.path.abspath(r)!=os.path.abspath(ROOT)]
+walk=[w for r in ROOTS for w in os.walk(r)]
+for dp,_,fs in walk:
     if 'i18n' in dp or 'target' in dp: continue
     for f in fs:
         if not f.endswith('.rs'): continue
@@ -41,10 +43,12 @@ with open(os.path.join(OUT,'tw_chars.tsv'),'w',encoding='utf-8') as cf:
         t=cc.convert(ch)
         if t!=ch: cf.write(ch+'\t'+t+'\n')
 enpath=os.path.join(OUT,'en.tsv'); existing={}
-if os.path.exists(enpath):
-    for line in open(enpath,encoding='utf-8'):
+for src in [os.environ.get('EN_EXTRA',''), enpath]:
+    if not src or not os.path.exists(src): continue
+    for line in open(src,encoding='utf-8'):
         if '\t' in line:
-            k,v=line.rstrip('\n').split('\t',1); existing[k]=v
+            k,v=line.rstrip('\n').split('\t',1)
+            if v or k not in existing: existing[k]=v
 with open(enpath,'w',encoding='utf-8') as en:
     for s in keys:
         k=esc(s); en.write(k+'\t'+existing.get(k,'')+'\n')

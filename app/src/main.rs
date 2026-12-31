@@ -10,11 +10,19 @@
 //! builds with `--features gui`.
 
 #[cfg(feature = "gui")]
+mod countries;
+#[cfg(feature = "gui")]
+mod device;
+#[cfg(feature = "gui")]
+mod emoji;
+#[cfg(feature = "gui")]
 mod files;
 #[cfg(feature = "gui")]
 mod gui;
 #[cfg(feature = "gui")]
 mod i18n;
+#[cfg(feature = "gui")]
+mod instance;
 #[cfg(feature = "gui")]
 mod media;
 #[cfg(feature = "gui")]
@@ -22,12 +30,26 @@ mod mediaprep;
 #[cfg(feature = "gui")]
 mod paths;
 #[cfg(feature = "gui")]
+mod pinyin;
+#[cfg(feature = "gui")]
+mod prefs;
+#[cfg(feature = "gui")]
 mod records;
 #[cfg(feature = "gui")]
+mod sync;
+#[cfg(feature = "gui")]
 mod theme;
+#[cfg(feature = "gui")]
+mod tones;
 mod udp;
 #[cfg(feature = "gui")]
+mod updater;
+#[cfg(feature = "gui")]
+mod vault;
+#[cfg(feature = "gui")]
 mod video;
+#[cfg(feature = "gui")]
+mod voicemail;
 
 use linefacet_engine::call::Account;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -46,7 +68,7 @@ pub fn account_from_env() -> Option<(Account, SocketAddr)> {
     let local_port = std::env::var("LINEFACET_LOCAL_PORT")
         .ok()
         .and_then(|p| p.parse().ok())
-        .unwrap_or(5080);
+        .unwrap_or(0);
     Some((
         Account {
             user,
@@ -85,7 +107,7 @@ fn headless() {
         );
         return;
     };
-    let (cmd, events) = match udp::spawn(account, server) {
+    let (cmd, events) = match udp::spawn(account, server, udp::Setup::default()) {
         Ok(x) => x,
         Err(e) => {
             eprintln!("无法建立 UDP 传输：{e}");
@@ -118,6 +140,7 @@ fn headless() {
                 .send(udp::Command::Sms {
                     target: t.to_string(),
                     text: text.to_string(),
+                    tag: String::new(),
                 })
                 .ok(),
             // conf 1202,1203 -> one INVITE to 1202*1203 (server-mixed conference, extensions only)
@@ -131,8 +154,17 @@ fn headless() {
             ["vanswer"] => cmd.send(udp::Command::Answer { video: Some(40002) }).ok(),
             ["hangup"] => cmd.send(udp::Command::Hangup).ok(),
             ["decline"] => cmd.send(udp::Command::Decline).ok(),
+            ["busy"] => cmd
+                .send(udp::Command::Reject {
+                    code: 486,
+                    reason: "Busy Here".into(),
+                    note: "busy".into(),
+                })
+                .ok(),
             ["quit"] | ["exit"] => {
                 cmd.send(udp::Command::Quit).ok();
+                // give the worker time to sign out (unregister), so calls stop coming to this address
+                std::thread::sleep(std::time::Duration::from_millis(1600));
                 break;
             }
             [""] => continue,

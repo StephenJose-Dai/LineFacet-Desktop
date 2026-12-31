@@ -15,7 +15,7 @@ path = "src/main.rs"
 # The `gui` feature pulls the window and media stack; the release is built with `--features gui`.
 [features]
 default = []
-gui = ["dep:eframe", "dep:egui", "dep:cpal", "dep:nokhwa", "dep:openh264", "dep:hound", "dep:ureq", "dep:rfd", "dep:serde_json", "dep:image"]
+gui = ["dep:eframe", "dep:egui", "dep:cpal", "dep:nokhwa", "dep:openh264", "dep:hound", "dep:ureq", "dep:rfd", "dep:serde_json", "dep:image", "dep:aes", "dep:ctr", "dep:hmac", "dep:sha1", "dep:getrandom", "dep:base64", "dep:aes-gcm", "dep:sha2"]
 
 [dependencies]
 linefacet-engine = { path = "../engine" }
@@ -29,6 +29,16 @@ hound = { version = "3.5", optional = true }
 ureq = { version = "2", optional = true }
 rfd = { version = "0.14", optional = true }
 serde_json = { version = "1", optional = true }
+# saved password / voicemail token, encrypted at rest (vault.rs)
+aes = { version = "0.8", optional = true }
+ctr = { version = "0.9", optional = true }
+hmac = { version = "0.12", optional = true }
+sha1 = { version = "0.10", optional = true }
+getrandom = { version = "0.2", optional = true }
+base64 = { version = "0.22", optional = true }
+# the app's built-in sounds (same files and format as the Android client, tones.rs)
+aes-gcm = { version = "0.10", optional = true }
+sha2 = { version = "0.10", optional = true }
 
 # Windows on ARM: many devices only ship OpenGL 1.1 by default, so draw with wgpu (Direct3D 12) there.
 [target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]

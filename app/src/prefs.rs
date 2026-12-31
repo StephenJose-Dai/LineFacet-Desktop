@@ -1,0 +1,210 @@
+//! The user's settings that are the same on every device (synced through the server, see
+//! docs/server/设置同步.md), plus device-only ones. Stored in `settings/prefs.json`.
+//!
+//! Synced: ringtone, message tone, waiting tone, key tones, auto-record, recording format, SRTP, language,
+//! blocking rules and the voicemail connection (not its token — each device gets its own from the admin).
+
+use linefacet_engine::block::Rules;
+use serde_json::{json, Value};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prefs {
+    pub ring: String,
+    pub sms_tone: String,
+    pub wait_tone: String,
+    pub key_tones: bool,
+    pub auto_record: bool,
+    pub record_format: String,
+    pub secure: bool,
+    pub lang: String,
+    pub rules: Rules,
+    pub vm_scheme: String,
+    pub vm_host: String,
+    pub vm_port: String,
+    pub vm_realtime: String,
+    pub vm_rt_port: String,
+    /// When these settings last changed (unix ms) and the server version they are based on.
+    pub changed_at: u64,
+    pub version: u64,
+    // ---- this device only
+    pub guide_version: String,
+    pub instance: String,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs {
+            ring: "builtin:0".into(),
+            sms_tone: "builtin:0".into(),
+            wait_tone: "builtin:0".into(),
+            key_tones: true,
+            auto_record: false,
+            record_format: "wav".into(),
+            secure: false,
+            lang: "auto".into(),
+            rules: Rules {
+                calls: true,
+                sms: true,
+                ..Default::default()
+            },
+            vm_scheme: "http".into(),
+            vm_host: String::new(),
+            vm_port: "8766".into(),
+            vm_realtime: "ws".into(),
+            vm_rt_port: String::new(),
+            changed_at: 0,
+            version: 0,
+            guide_version: String::new(),
+            instance: String::new(),
+        }
+    }
+}
+
+fn path() -> std::path::PathBuf {
+    crate::paths::sub("settings").join("prefs.json")
+}
+
+fn st(v: &Value, k: &str, d: &str) -> String {
+    v.get(k)
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| d.to_string())
+}
+fn bo(v: &Value, k: &str, d: bool) -> bool {
+    v.get(k).and_then(|x| x.as_bool()).unwrap_or(d)
+}
+
+impl Prefs {
+    pub fn load() -> Prefs {
+        let v: Value = std::fs::read(path())
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(Value::Null);
+        let mut p = Prefs::default();
+        if let Some(s) = v.get("synced") {
+            p.apply_synced(s);
+        }
+        p.changed_at = v.get("changed_at").and_then(|x| x.as_u64()).unwrap_or(0);
+        p.version = v.get("version").and_then(|x| x.as_u64()).unwrap_or(0);
+        p.guide_version = st(&v, "guide_version", "");
+        p.instance = st(&v, "instance", "");
+        if p.instance.len() != 36 {
+            p.instance = new_uuid();
+            p.save();
+        }
+        p
+    }
+
+    pub fn save(&self) {
+        let v = json!({
+            "synced": self.synced(),
+            "changed_at": self.changed_at,
+            "version": self.version,
+            "guide_version": self.guide_version,
+            "instance": self.instance,
+        });
+        let p = path();
+        let tmp = p.with_extension("tmp");
+        if std::fs::write(&tmp, v.to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+
+    /// A setting the user changed here: saved, and marked to be sent to the other devices.
+    pub fn touch(&mut self) {
+        self.changed_at = crate::records::unix_now() * 1000;
+        self.save();
+    }
+
+    /// The part every device shares, as the server stores it (`settings` object of the sync document).
+    pub fn synced(&self) -> Value {
+        json!({
+            "ringtone": self.ring, "sms_tone": self.sms_tone, "wait_tone": self.wait_tone,
+            "key_tones": self.key_tones, "auto_record": self.auto_record, "record_format": self.record_format,
+            "srtp": self.secure, "language": self.lang,
+            "blocking": serde_json::to_value(&self.rules).unwrap_or(Value::Null),
+            "voicemail": {"scheme": self.vm_scheme, "host": self.vm_host, "port": self.vm_port,
+                          "realtime": self.vm_realtime, "realtime_port": self.vm_rt_port},
+        })
+    }
+
+    /// Take settings from another device. Unknown keys are ignored, missing ones keep their value.
+    pub fn apply_synced(&mut self, s: &Value) {
+        let tone = |v: String, d: &str| {
+            if v == "silent"
+                || v.strip_prefix("builtin:").map(|n| n.parse::<u32>().is_ok()) == Some(true)
+            {
+                v
+            } else {
+                d.to_string() // e.g. a sound imported on the phone: not on this device
+            }
+        };
+        self.ring = tone(st(s, "ringtone", &self.ring), &self.ring.clone());
+        self.sms_tone = tone(st(s, "sms_tone", &self.sms_tone), &self.sms_tone.clone());
+        self.wait_tone = tone(st(s, "wait_tone", &self.wait_tone), &self.wait_tone.clone());
+        self.key_tones = bo(s, "key_tones", self.key_tones);
+        self.auto_record = bo(s, "auto_record", self.auto_record);
+        self.record_format = st(s, "record_format", &self.record_format);
+        self.secure = bo(s, "srtp", self.secure);
+        let lang = st(s, "language", &self.lang);
+        if ["auto", "simp", "trad", "en"].contains(&lang.as_str()) {
+            self.lang = lang;
+        }
+        if let Some(b) = s.get("blocking") {
+            if let Ok(r) = serde_json::from_value::<Rules>(b.clone()) {
+                self.rules = r;
+            }
+        }
+        if let Some(vm) = s.get("voicemail") {
+            self.vm_scheme = if st(vm, "scheme", &self.vm_scheme) == "https" {
+                "https".into()
+            } else {
+                "http".into()
+            };
+            self.vm_host = st(vm, "host", &self.vm_host);
+            self.vm_port = st(vm, "port", &self.vm_port);
+            self.vm_realtime = if st(vm, "realtime", &self.vm_realtime) == "sse" {
+                "sse".into()
+            } else {
+                "ws".into()
+            };
+            self.vm_rt_port = st(vm, "realtime_port", &self.vm_rt_port);
+        }
+    }
+}
+
+fn new_uuid() -> String {
+    let mut b = [0u8; 16];
+    let _ = getrandom::getrandom(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synced_round_trip_and_unknown_tones() {
+        let mut a = Prefs::default();
+        a.ring = "builtin:12".into();
+        a.rules.numbers = vec!["400*".into()];
+        a.vm_host = "192.168.1.10".into();
+        let mut b = Prefs::default();
+        b.apply_synced(&a.synced());
+        assert_eq!(b.synced(), a.synced());
+        b.apply_synced(&json!({"ringtone": "file:6f1c2a9e-0000-4000-8000-0123456789ab", "language": "klingon"}));
+        assert_eq!(b.ring, "builtin:12", "a sound only the phone has");
+        assert_eq!(b.lang, "auto");
+        assert_eq!(new_uuid().len(), 36);
+    }
+}

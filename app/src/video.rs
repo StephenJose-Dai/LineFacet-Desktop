@@ -21,6 +21,7 @@ pub type FrameSlot = Arc<Mutex<Option<(usize, usize, Vec<u8>)>>>;
 pub struct VideoCall {
     stop: Arc<AtomicBool>,
     camera_off: Arc<AtomicBool>,
+    force_key: Arc<AtomicBool>,
 }
 
 impl VideoCall {
@@ -95,11 +96,20 @@ impl VideoCall {
                 }
             });
         }
-        Ok(VideoCall { stop, camera_off })
+        Ok(VideoCall {
+            stop,
+            camera_off,
+            force_key,
+        })
     }
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Send a keyframe next (the server or peer asked with SIP INFO picture_fast_update).
+    pub fn request_keyframe(&self) {
+        self.force_key.store(true, Ordering::Relaxed);
     }
 
     /// Turn the local camera off (stop capturing/sending; still receive the peer) or back on.

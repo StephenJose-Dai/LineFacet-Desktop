@@ -291,6 +291,7 @@ jobs:
         run: |
           mkdir -p release
           find artifacts -type f -exec cp {} release/ \;
+          python3 tools/release.py manifest release --version "$VERSION" --notes "$NOTES"
           python3 tools/release.py sums release
           (cd release && sha256sum -c SHA256SUMS.txt)
           python3 tools/release.py notes --version "$VERSION" --notes "$NOTES" --out release-notes.md

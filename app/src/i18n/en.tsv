@@ -1,21 +1,164 @@
 视频采集/编码停止：	Video capture/encoding stopped: 
 视频解码停止：	Video decoding stopped: 
-呼叫失败	Call failed
+已在 HUAWEI Mate 60 接听	Answered on HUAWEI Mate 60
+这个分机最多同时在 2 台 Android 设备上登录，请先在其他设备上退出	This extension can be signed in on at most 2 Android devices; sign out on another one first
 对方挂断	The other party hung up
+呼叫失败	Call failed
 对方取消	Caller canceled
 本端挂断	You hung up
 已拒接	Declined
 跟随系统	Follow system
-简体中文	
-繁體中文	
-拨号	Dialer
+简体中文	简体中文
+繁體中文	繁體中文
+设置同步冲突，稍后重试	Settings sync conflict, will retry
+登录成功，欢迎使用	Signed in — welcome
+右上角显示“已注册”就可以打电话、收发短信了。断网或切换网络后会自动重新连接，不用再登录。	When the top right shows “Registered” you can make calls and send messages. After a network drop or change LineFacet reconnects by itself.
+输入数字就能找到人	Type digits to find people
+按姓名首字母对应的数字键，例如张三是 Z、S，按 97 就会出现，点一下名字直接呼出。也可以直接用电脑键盘输入号码，回车拨打。	Press the keys of a name's initials (Zhang San is Z, S: press 97) and click the name to call. You can also type a number on the keyboard and press Enter.
+拨打国外号码	Calling abroad
+右键点 0 输入 +，再输入国家码和号码，例如日本是 +81。也可以点“国际”选择国家和地区。需要线路已开通国际长途。	Right-click 0 for +, then the country code and number (Japan is +81), or pick a country under “Intl”. Your line must allow international calls.
+给联系人换上铃声	Give contacts their own ringtone
+每个联系人都可以设置专属来电铃声和等待音，听声音就知道是谁打来的。	Every contact can have its own ringtone and waiting tone, so you know who is calling by ear.
+短信和通话录音	Messages and call recording
+同一个号码的短信归在一起，可以一次发给多个人。通话时点“录音”，或在设置里打开自动录音。录音前请告知对方。	Messages from one number are grouped and can go to several people at once. Click “Record” in a call or turn on auto-record in Settings. Tell the other side before recording.
+自己决定拦截谁	Decide who gets blocked
+在“设置 > 骚扰拦截”添加号码、号段或短信关键词。点开通话或短信记录，也能直接加入黑名单。	Add numbers, ranges or message keywords under Settings > Blocking, or blacklist straight from a call or message.
+最后一步，不漏接电话	Last step: never miss a call
+点右上角的 — 把窗口收起，LineFacet 仍在接听来电；点 ✕ 会退出，退出后收不到来电。设置会和你手机上的 LineFacet 同步。	Click — at the top right to tuck the window away; LineFacet keeps taking calls. ✕ quits, and then no calls come in. Settings stay in sync with LineFacet on your phone.
+认证失败，请核对分机号、密码和认证域	Authentication failed: check the extension, password and domain
+服务器拒绝登录，请核对分机号、密码和认证域	The server refused the sign-in: check the extension, password and domain
+服务器上没有这个分机	This extension does not exist on the server
+连不上服务器，请检查地址、端口和网络	Cannot reach the server: check the address, port and network
+服务器暂时不可用	The server is temporarily unavailable
+注册失败 	Registration failed 
+重连中	Reconnecting
+其他设备	another device
+此分机正在 	This extension is in a call on 
+ 上通话，本机暂时不能拨打	; you can't dial from here for now
+ 上通话，本机只能拨打紧急号码，短信照常使用	; only emergency numbers can be dialled here, messages still work
+短信未送达 	Message not delivered 
+对方没有接受这次更改	The other side did not accept the change
+已拦截来电 	Blocked call 
+已拦截短信 	Blocked message 
+定位已关闭，已下线	Location is off — signed out
+已同步其他设备的设置	Settings taken from your other device
+设置已同步到其他设备	Settings sent to your other devices
+设置同步失败：	Settings sync failed: 
+设置已是最新	Settings are up to date
+新语音留言 	New voicemail 
+退出 LineFacet（退出后收不到来电）	Quit LineFacet (no calls come in after quitting)
+还原	Restore
+最大化	Maximize
+收起窗口（仍可接听来电）	Minimize (calls still come in)
+跳过	Skip
+开始使用	Get started
+下一步	Next
+上一步	Back
+LineFacet 使用条款与隐私说明	LineFacet terms of use and privacy notice
+关闭	Close
+不同意并退出	Decline and quit
+同意并继续	Agree and continue
+需要使用位置	Location is required
+和手机版一样，LineFacet 必须允许使用位置并保持定位服务开启才能使用。Windows：设置 > 隐私和安全性 > 位置，打开“定位服务”和“允许桌面应用访问你的位置”。	As on the phone, LineFacet only works with location allowed and the location service on. Windows: Settings > Privacy & security > Location — turn on “Location services” and “Let desktop apps access your location”.
+打开位置设置	Open location settings
+重新检测	Check again
+跟随设置	Use the general setting
+无声	Silent
+账号	Account
+分机	Extension
+退出登录	Sign out
+铃声与提示音	Ringtones and sounds
+来电铃声	Ringtone
+短信提示音	Message tone
+等待音	Waiting tone
+试听	Preview
+拨号键音 · 钢琴	Key tones · piano
 通话	Calls
-短信	Messages
-联系人	Contacts
+自动录制每次通话	Auto-record every call
+音视频使用 SRTP 加密（重新登录后生效）	Encrypt audio/video with SRTP (after signing in again)
+通话录音	Call recordings
+骚扰拦截	Blocking
+语音留言	Voicemail
+声音设备	Sound devices
+麦克风	Microphone
+默认	Default
+扬声器	Speaker
+刷新设备列表	Refresh device list
+更改在下一次通话时生效。	Changes apply from the next call.
+语言 / Language	语言 / Language
+退出软件	Quit LineFacet
+退出后收不到来电和短信，直到再次打开。	After quitting, no calls or messages come in until you open it again.
 设置	Settings
+开启骚扰拦截	Turn on blocking
+拦截来电	Block calls
+拦截短信	Block messages
+拒接隐藏号码	Refuse hidden numbers
+只接联系人的来电（陌生号码以“忙”拒接）	Only calls from contacts (others get “busy”)
+被拦截的来电以“忙”拒接，服务端开通了留言时可能转到留言。规则会同步到你的其他设备。	Blocked calls are refused as busy and may go to voicemail if the server offers it. The rules sync to your other devices.
+黑名单号码和号段	Blacklisted numbers and ranges
+号码，或号段如 400*	Number, or a range like 400*
+添加	Add
+移除	Remove
+短信关键词	Message keywords
+例如 贷款	e.g. loan
+关键词不拦截联系人发来的短信。	Keywords never block messages from contacts.
+拦截记录	Blocked log
+清空	Clear
+还没有拦截记录	Nothing blocked yet
+来电	Incoming call
+短信	Messages
+昨天	Yesterday
+已加入黑名单 	Blacklisted 
+语音留言设置	Voicemail settings
+连接方式（按服务端的设置选）	Connection (as set on the server)
+服务器地址（留空用 SIP 服务器）	Server address (empty = the SIP server)
+192.168.1.10 或域名	192.168.1.10 or a domain
+端口	Port
+实时通知方式	Live updates
+实时端口（留空自动探测）	Live port (empty = detect)
+留空自动探测	Empty = detect
+设备令牌	Device token
+连接方式和实时方式要和电脑上服务端的设置一致。令牌由管理员在服务端为这个分机生成，加密保存在本机，不会同步到其他设备。	Connection and live-update settings must match the server. The admin creates the token for this extension on the server; it is kept encrypted here and is not synced.
+保存	Save
+取消	Cancel
+未听 	Unheard 
+ 条 · 共 	 · total 
+ 条	 
+● 实时	● Live
+○ 离线	○ Offline
+刷新	Refresh
+正在加载…	Loading…
+没有语音留言	No voicemail
+有新留言时会自动出现。	New voicemail shows up here by itself.
+未知号码	Unknown number
+ 秒	 s
+删除	Delete
+标为未听	Mark unheard
+标为已听	Mark heard
+回拨	Call back
+播放	Play
+加载更多	Load more
+继续	Resume
+暂停	Pause
+录音保存在：	Recordings are saved in: 
+打开录音文件夹	Open recordings folder
+录音以“年月日时分秒-主叫-被叫”命名，双方声音合成一个文件。录音前请告知对方并遵守当地法律。	Recordings are named “date time-caller-callee” with both sides in one file. Tell the other side before recording and follow local law.
+还没有录音	No recordings yet
+在线更新	Online update
+检查更新	Check for updates
+启动后会自动检查新版本。	New versions are checked at start.
+正在检查…	Checking…
+已是最新版本	You have the latest version
+发现新版本 	New version 
+下载并安装	Download and install
+ 已下载并校验通过	 downloaded and verified
+立即安装	Install now
+拨号	Dialer
+联系人	Contacts
 更多	More
 多方会议	Conference
 没有连接到服务器	Not connected to the server
+一次最多发给 20 人	At most 20 recipients at once
 需要更新	Update required
 已注册	Registered
 注册中	Registering
@@ -27,22 +170,28 @@
 正在注册…	Registering…
 返回登录	Back to sign-in
 登录 SIP 账户后即可使用	Sign in to your SIP account to start
+服务器地址	Server address
+例如 192.168.1.100	e.g. 192.168.1.100
+SIP 端口	SIP port
 分机号	Extension
 例如 1001	e.g. 1001
-密码	Password
-服务器 host:port	Server host:port
-例如 192.168.1.100:5060	e.g. 192.168.1.100:5060
 认证域	Realm
-本地端口	Local port
-音视频使用 SRTP 加密	Encrypt audio/video with SRTP
-自动录制每次通话	Auto-record every call
+密码	Password
+隐藏	Hide
+显示	Show
+记住密码（加密保存，下次打开自动登录）	Remember password (encrypted; signs in by itself next time)
+音视频使用 SRTP 加密 · 传输协议 UDP	Encrypt audio/video with SRTP · transport UDP
+注册成功后才会进入软件	The app opens once registration succeeds
 连接并注册	Connect and register
+使用条款与隐私说明	Terms and privacy
 输入号码	Enter number
 视频	Video
 呼叫	Call
-删除	Delete
 删除一位，右键清空	Delete one digit; right-click to clear
 右键 0 输入 +，回车直接呼叫	Right-click 0 for +, Enter to call
+国际	Intl
+拨打国外号码：选择国家和地区	Call abroad: choose a country or region
+匹配的联系人	Matching contacts
 只能邀请本服务器的分机，外线号码不能参加。	Only this server's extensions can join; outside numbers can't.
 分机号，用逗号隔开	Extensions, separated by commas
 语音会议	Voice conference
@@ -54,33 +203,46 @@
 还没有通话记录	No calls yet
 呼入	Incoming
 呼出	Outgoing
-昨天	Yesterday
 未接	Missed
 未接通	Not connected
-回拨	Call back
 视频通话	Video call
 发短信	Send message
 通话记录	Call history
-清空	Clear
+搜索姓名或号码	Search name or number
+右键一条记录可删除或加入黑名单	Right-click an entry to delete or blacklist it
+删除这条记录	Delete this entry
+加入黑名单	Blacklist
 ＋ 新短信	＋ New message
 还没有短信	No messages yet
+搜索号码、姓名或内容	Search number, name or text
+删除这个会话	Delete this conversation
 新短信	New message
 发给	To
 号码或分机	Number or extension
 选择一个会话，或点“＋ 新短信”	Pick a conversation, or click “＋ New message”
+这是服务端发来的未接来电通知，不能回复。	Missed-call notices from the server cannot be answered.
 表情	Emoji
 发送图片、录音、视频等文件	Send images, recordings, videos and other files
 收藏的表情（右键移除）	Saved stickers (right-click to remove)
 [表情]	[Sticker]
 对方为外线或服务号码，仅支持文字短信。	The other party is an outside or service number; text only.
+按 	billed as 
+ 条计费	 messages
 输入短信，Ctrl+Enter 发送	Type a message, Ctrl+Enter to send
 发送	Send
 下载	Download
 收藏为表情	Save as sticker
+发送中…	Sending…
+未送达 · 点击重新发送	Not delivered · click to resend
 ＋ 新建	＋ New
-搜索姓名或号码	Search name or number
 还没有联系人，请新建	No contacts yet—add one
 选择联系人，或点“＋ 新建”	Pick a contact, or click “＋ New”
+职位	Title
+邮箱	Email
+住址	Address
+博客	Blog
+生日	Birthday
+备注	Note
 编辑	Edit
 编辑联系人	Edit contact
 新建联系人	New contact
@@ -90,39 +252,28 @@
 移除这个号码	Remove this number
 ＋ 添加号码	＋ Add number
 公司	Company
-备注	Note
-保存	Save
-取消	Cancel
-账号	Account
-分机	Extension
-退出登录	Sign out
-音视频使用 SRTP 加密（重新登录后生效）	Encrypt audio/video with SRTP (after signing in again)
-录音保存在：	Recordings are saved in: 
-打开录音文件夹	Open recordings folder
-声音设备	Sound devices
-麦克风	Microphone
-默认	Default
-扬声器	Speaker
-刷新设备列表	Refresh device list
-试听铃声	Play ringtone
-更改在下一次通话时生效。	Changes apply from the next call.
-语言 / Language	语言 / Language
+例如 1990-01-31	e.g. 1990-01-31
 关于 LineFacet	About LineFacet
 版本 	Version 
 本软件由戴戴的Linux强力驱动	Powered by Daidai's Linux
 打开下载文件夹	Open downloads folder
 打开数据文件夹	Open data folder
 没有找到中文字体，中文可能显示为方块。请安装 Noto Sans CJK 或文泉驿字体。	No Chinese font found, so Chinese may show as boxes. Install Noto Sans CJK or WenQuanYi.
+本机信息	This computer
+设备编号：	Device ID: 
+再看一遍引导	Show the guide again
 运行日志	Log
 复制	Copy
 已复制	Copied
 会议室	Meeting room
 邀请您参加会议	invites you to a conference
 视频来电	Incoming video call
-来电	Incoming call
 人在会议中	in the meeting
 已静音	Muted
+对方振铃…	Ringing…
 正在呼叫…	Calling…
+已保持	On hold
+录音中	Recording
 邀请	Invite
 转为会议	Make it a conference
 会先结束当前通话，约 1 秒后重新呼叫对方和新成员进入会议。	The current call ends first; about a second later the other party and the new people are called into the conference.
@@ -136,12 +287,139 @@
 切回语音	Back to voice
 加人	Add people
 结束会议	End conference
+键盘	Keypad
+取消保持	Resume
+保持	Hold
+停止录音	Stop recording
+录音	Record
 挂断	Hang up
 会议成员	Members
 我	me
 主持人	host
 移出	Remove
 再次呼叫	Call again
+令牌无效或已过期，请向管理员重新获取	The token is invalid or expired; ask the admin for a new one
+令牌没有这个权限	The token lacks this permission
+你的网络地址不被允许，请联系管理员	Your network address is not allowed; contact the admin
+这条留言正在使用，请稍后	This voicemail is busy, try again shortly
+录音缺失或损坏	The recording is missing or damaged
+留言不存在	Voicemail not found
+操作太频繁，请稍后再试	Too many requests, try again later
+连接失败，请检查地址和网络	Connection failed: check the address and network
+下载失败	Download failed
+无法播放这条留言	Cannot play this voicemail
+留言令牌无效，请重新设置	The voicemail token is invalid; set it again
+留言令牌无效，或你的网络地址不被允许	The voicemail token is invalid or your address is not allowed
+检查更新失败，请稍后再试	Could not check for updates, try again later
+下载失败，请检查网络	Download failed: check the network
+下载中断，请重试	Download interrupted, try again
+安装包校验失败，已删除	The installer failed verification and was deleted
+中国香港	Hong Kong (China)
+中国澳门	Macao (China)
+中国台湾	Taiwan (China)
+美国、加拿大	USA, Canada
+日本	Japan
+韩国	South Korea
+新加坡	Singapore
+马来西亚	Malaysia
+泰国	Thailand
+越南	Vietnam
+英国	United Kingdom
+德国	Germany
+法国	France
+澳大利亚	Australia
+俄罗斯、哈萨克斯坦	Russia, Kazakhstan
+埃及	Egypt
+南非	South Africa
+希腊	Greece
+荷兰	Netherlands
+比利时	Belgium
+西班牙	Spain
+匈牙利	Hungary
+意大利	Italy
+罗马尼亚	Romania
+瑞士	Switzerland
+奥地利	Austria
+丹麦	Denmark
+瑞典	Sweden
+挪威	Norway
+波兰	Poland
+秘鲁	Peru
+墨西哥	Mexico
+古巴	Cuba
+阿根廷	Argentina
+巴西	Brazil
+智利	Chile
+哥伦比亚	Colombia
+委内瑞拉	Venezuela
+印度尼西亚	Indonesia
+菲律宾	Philippines
+新西兰	New Zealand
+中国大陆	Mainland China
+土耳其	Türkiye
+印度	India
+巴基斯坦	Pakistan
+阿富汗	Afghanistan
+斯里兰卡	Sri Lanka
+缅甸	Myanmar
+伊朗	Iran
+摩洛哥	Morocco
+阿尔及利亚	Algeria
+突尼斯	Tunisia
+利比亚	Libya
+加纳	Ghana
+尼日利亚	Nigeria
+安哥拉	Angola
+埃塞俄比亚	Ethiopia
+肯尼亚	Kenya
+坦桑尼亚	Tanzania
+乌干达	Uganda
+赞比亚	Zambia
+津巴布韦	Zimbabwe
+葡萄牙	Portugal
+卢森堡	Luxembourg
+爱尔兰	Ireland
+冰岛	Iceland
+芬兰	Finland
+保加利亚	Bulgaria
+立陶宛	Lithuania
+拉脱维亚	Latvia
+爱沙尼亚	Estonia
+白俄罗斯	Belarus
+乌克兰	Ukraine
+塞尔维亚	Serbia
+克罗地亚	Croatia
+斯洛文尼亚	Slovenia
+捷克	Czechia
+斯洛伐克	Slovakia
+厄瓜多尔	Ecuador
+巴拉圭	Paraguay
+乌拉圭	Uruguay
+文莱	Brunei
+斐济	Fiji
+朝鲜	North Korea
+柬埔寨	Cambodia
+老挝	Laos
+孟加拉国	Bangladesh
+马尔代夫	Maldives
+黎巴嫩	Lebanon
+约旦	Jordan
+伊拉克	Iraq
+科威特	Kuwait
+沙特阿拉伯	Saudi Arabia
+阿曼	Oman
+阿联酋	UAE
+以色列	Israel
+巴林	Bahrain
+卡塔尔	Qatar
+蒙古	Mongolia
+尼泊尔	Nepal
+塔吉克斯坦	Tajikistan
+土库曼斯坦	Turkmenistan
+阿塞拜疆	Azerbaijan
+格鲁吉亚	Georgia
+吉尔吉斯斯坦	Kyrgyzstan
+乌兹别克斯坦	Uzbekistan
 上传响应无法解析	Can't parse the upload response
 设置环境变量后再运行：\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\n命令：dial <分机> | video <分机> | conf <分机,分机> | sms <分机> <内容> | answer | vanswer | hangup | quit	Set the environment variables, then run:\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\nCommands: dial <ext> | video <ext> | conf <ext,ext> | sms <ext> <text> | answer | vanswer | hangup | quit
 已发送注册请求。输入命令（dial/video/conf/sms/answer/vanswer/hangup/quit）：	Registration request sent. Enter a command (dial/video/conf/sms/answer/vanswer/hangup/quit):
@@ -158,6 +436,9 @@
 无人接听	No answer
 不在线	Offline
 无法加入	Couldn't join
+SIP 端口应为 1–65535 的数字	The SIP port must be a number from 1 to 65535
+请填写服务器地址和端口	Enter the server address and port
+找不到这个服务器地址，请检查	This server address cannot be found, please check it
 服务器地址无效	Invalid server address
 已发送注册请求	Registration request sent
 无法建立 UDP：	Can't set up UDP: 
@@ -181,14 +462,13 @@
 注册成功	Registered successfully
 文件短信已开启	File messaging enabled
 服务端未开启文件短信	The server hasn't enabled file messaging
-注册失败 	Registration failed 
-对方振铃…	Ringing…
 对方振铃	Ringing
 已接通 · 音频 	Connected · audio 
 (加密)	(encrypted)
  · 视频 	 · video 
 音频启动失败：	Couldn't start audio: 
 视频启动失败：	Couldn't start video: 
+没有麦克风，已拒接来电 	No microphone, call refused: 
 来电：	Incoming: 
 （视频）	 (video)
 短信 	SMS 
@@ -196,3 +476,82 @@
 字节	bytes
 最低版本：	Minimum version: 
 No CJK font found / 没有找到中文字体	No CJK font found / 没有找到中文字体
+钢琴序曲	Piano prelude
+经典电话	Classic phone
+水晶铃声	Crystal
+清风	Breeze
+数字节拍	Digital beat
+Linefacet 经典 1	Linefacet classic 1
+Linefacet 经典 2	Linefacet classic 2
+Linefacet 经典 3	Linefacet classic 3
+Linefacet 经典 4	Linefacet classic 4
+Linefacet 经典 5	Linefacet classic 5
+Linefacet 经典 6	Linefacet classic 6
+木琴跳跃	Xylophone hop
+八音盒	Music box
+吉他拨弦	Guitar pluck
+竖琴流水	Harp stream
+电子脉冲	Electronic pulse
+晨光	Morning light
+竹韵	Bamboo
+复古双铃	Retro double bell
+水滴	Drop
+清脆玻璃	Glass
+钢琴双音	Piano two notes
+轻柔提示	Soft
+单音叮	Ding
+Linefacet 经典提示	Linefacet classic
+气泡	Bubble
+木琴	Xylophone
+风铃	Wind chime
+轻敲	Knock
+上扬	Rise
+拨弦	Pluck
+电子短音	Beep
+小铃铛	Little bell
+标准等待音（嘟—嘟—）	Standard ringback (beep—beep—)
+正在确定位置…	Finding your location…
+电脑的定位服务已关闭	The computer's location service is off
+没有允许 LineFacet 使用位置	LineFacet is not allowed to use location
+这台电脑没有定位服务	This computer has no location service
+南纬	S
+北纬	N
+西经	W
+东经	E
+隐藏号码	Hidden number
+黑名单	Blacklist
+不在联系人中	Not in contacts
+请先结束当前通话	End the current call first
+对方没有确认接听	The other side never confirmed the answer
+来电已超时	The incoming call timed out
+服务器没有响应	The server did not respond
+会议操作没有响应	The conference control got no answer
+对方的媒体设置不兼容	The other side's media settings are not compatible
+已取消	Cancelled
+通话已断开	The call was disconnected
+其他 SIP 软件	other SIP apps
+此分机已在其他设备登录，本机已退出	This extension signed in on another device; signed out here
+管理员已让本机退出登录	The administrator signed this device out
+这种设备	this kind of device
+这个分机同时登录的设备已满，请先在其他设备上退出	Too many devices are signed in to this extension; sign out on another one first
+这个分机不能在本机登录，请联系管理员	This extension can't sign in here; contact the administrator
+分机认证失败	Extension authentication failed
+服务器不允许这次呼叫	The server does not allow this call
+号码不存在	Number does not exist
+对方无应答	No answer
+对方未注册、不在线或暂时无法接听	The other side is not registered, offline or cannot answer now
+号码不完整	Number incomplete
+对方正忙	Busy
+服务器不接受这次通话的语音设置	The server does not accept this call's voice settings
+服务器或线路暂时不可用	Server or line temporarily unavailable
+对方已拒接	Declined
+对方不支持这次通话的媒体设置（SIP 488）	The other side does not support this call's media settings (SIP 488)
+只能邀请分机	Only extensions can be invited
+请至少选择一个其他分机	Choose at least one other extension
+您没有加入这场会议的权限	You may not join this conference
+只有主持人可以操作	Only the host can do this
+您不在会议中	You are not in the conference
+会议已结束	The conference has ended
+会议操作格式不正确	Malformed conference request
+媒体设置不能加入会议	Media settings cannot join the conference
+版本太低，请更新后再试	This version is too old; please update and try again

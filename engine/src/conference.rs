@@ -193,6 +193,11 @@ fn hex(b: u8) -> Option<u8> {
 }
 
 /// %XX → byte, then UTF-8 (invalid sequences become U+FFFD). Works on bytes, so it never splits a char.
+/// Percent-decoded UTF-8 (for server texts in headers).
+pub fn decode(s: &str) -> String {
+    percent_decode(s)
+}
+
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());

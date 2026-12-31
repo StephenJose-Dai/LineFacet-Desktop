@@ -254,6 +254,7 @@ const ICON_FILES: &[(&str, &[u8])] = icon_files!(
     "ic_call_keypad",
     "ic_call_speaker",
     "ic_call_record",
+    "ic_call_hold",
     "logo_96",
     "ic_backspace",
     "ic_message",

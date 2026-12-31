@@ -40,6 +40,7 @@ pub fn output_names() -> Vec<String> {
 pub struct AudioCall {
     stop: Arc<AtomicBool>,
     muted: Arc<AtomicBool>, // send silence instead of the microphone (RTP keeps flowing for NAT)
+    recording: Arc<AtomicBool>, // write both directions to record_dir (can start/stop mid-call)
     // cpal streams are not Send on every platform, so they are owned here on the GUI thread and
     // dropped (which stops them) when the call ends.
     _streams: Vec<cpal::Stream>,
@@ -71,6 +72,7 @@ impl AudioCall {
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
         let stop = Arc::new(AtomicBool::new(false));
         let muted = Arc::new(AtomicBool::new(false));
+        let recording = Arc::new(AtomicBool::new(false));
 
         // Shared playback queue (8 kHz samples), fed by the receiver, drained by the output stream.
         let playback: Arc<Mutex<std::collections::VecDeque<i16>>> =
@@ -143,9 +145,9 @@ impl AudioCall {
             let ts = Arc::new(AtomicU32::new(0));
             let ssrc = 0x4C46_0001;
             let mut tx = keys.map(|(local, _)| Srtp::new(&local).unwrap());
-            let mut rec = record_dir
-                .as_ref()
-                .and_then(|d| hound::WavWriter::create(format!("{d}/send.wav"), wav_spec).ok());
+            let mut rec: Option<hound::WavWriter<std::io::BufWriter<std::fs::File>>> = None;
+            let rec_path = record_dir.as_ref().map(|d| format!("{d}/send.wav"));
+            let recording = recording.clone();
             let muted = muted.clone();
             thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
@@ -160,9 +162,16 @@ impl AudioCall {
                             vec![0i16; FRAME] // comfort silence keeps RTP/NAT alive
                         }
                     };
-                    if let Some(w) = rec.as_mut() {
-                        for &sample in &frame {
-                            let _ = w.write_sample(sample);
+                    if recording.load(Ordering::Relaxed) {
+                        if rec.is_none() {
+                            rec = rec_path
+                                .as_ref()
+                                .and_then(|p| hound::WavWriter::create(p, wav_spec).ok());
+                        }
+                        if let Some(w) = rec.as_mut() {
+                            for &sample in &frame {
+                                let _ = w.write_sample(sample);
+                            }
                         }
                     }
                     let payload = g711::encode(&frame, payload_type);
@@ -187,9 +196,9 @@ impl AudioCall {
             let stop = stop.clone();
             let playback = playback.clone();
             let mut rx = keys.map(|(_, remote)| Srtp::new(&remote).unwrap());
-            let mut rec = record_dir
-                .as_ref()
-                .and_then(|d| hound::WavWriter::create(format!("{d}/recv.wav"), wav_spec).ok());
+            let mut rec: Option<hound::WavWriter<std::io::BufWriter<std::fs::File>>> = None;
+            let rec_path = record_dir.as_ref().map(|d| format!("{d}/recv.wav"));
+            let recording = recording.clone();
             thread::spawn(move || {
                 let mut jitter = JitterBuffer::new(50); // bounded ~1s
                 let mut buf = [0u8; 2048];
@@ -206,9 +215,16 @@ impl AudioCall {
                             jitter.push(p.seq, p.payload);
                             while let Some(pl) = jitter.pop() {
                                 let pcm = g711::decode(&pl, payload_type);
-                                if let Some(w) = rec.as_mut() {
-                                    for &s in &pcm {
-                                        let _ = w.write_sample(s);
+                                if recording.load(Ordering::Relaxed) {
+                                    if rec.is_none() {
+                                        rec = rec_path.as_ref().and_then(|p| {
+                                            hound::WavWriter::create(p, wav_spec).ok()
+                                        });
+                                    }
+                                    if let Some(w) = rec.as_mut() {
+                                        for &s in &pcm {
+                                            let _ = w.write_sample(s);
+                                        }
                                     }
                                 }
                                 let mut q = playback.lock().unwrap();
@@ -231,12 +247,18 @@ impl AudioCall {
         Ok(AudioCall {
             stop,
             muted,
+            recording,
             _streams: streams,
         })
     }
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Start / stop writing the call to its recording folder (both directions).
+    pub fn set_recording(&self, on: bool) {
+        self.recording.store(on, Ordering::Relaxed);
     }
 
     /// Microphone off/on for this call; the peer hears silence while muted.
@@ -249,6 +271,40 @@ impl Drop for AudioCall {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// After the call: mix `send.wav` and `recv.wav` of `dir` into one file `out` (both sides, like the
+/// phone's recordings) and remove the parts. Runs on a worker thread; waits for the writers to close.
+pub fn finish_recording(dir: std::path::PathBuf, out: std::path::PathBuf) {
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(400));
+        let read = |name: &str| -> Vec<i16> {
+            hound::WavReader::open(dir.join(name))
+                .map(|r| r.into_samples::<i16>().filter_map(Result::ok).collect())
+                .unwrap_or_default()
+        };
+        let (a, b) = (read("send.wav"), read("recv.wav"));
+        if a.is_empty() && b.is_empty() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        if let Ok(mut w) = hound::WavWriter::create(&out, spec) {
+            for i in 0..a.len().max(b.len()) {
+                let v =
+                    a.get(i).copied().unwrap_or(0) as i32 + b.get(i).copied().unwrap_or(0) as i32;
+                let _ = w.write_sample(v.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+            }
+            if w.finalize().is_ok() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    });
 }
 
 /// Linear resample a mono signal from `from` Hz to `to` Hz.
@@ -293,6 +349,18 @@ fn pull_playback(
         }
     }
     out
+}
+
+/// An output stream fed by `fill(len) -> samples` (interleaved f32), for tones.rs.
+pub fn output_stream<F>(
+    dev: &cpal::Device,
+    cfg: &cpal::SupportedStreamConfig,
+    fill: F,
+) -> Result<cpal::Stream, cpal::BuildStreamError>
+where
+    F: FnMut(usize) -> Vec<f32> + Send + 'static,
+{
+    build_output(dev, cfg, fill)
 }
 
 fn build_output<F>(
@@ -363,72 +431,5 @@ where
             None,
         ),
         _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
-    }
-}
-
-/// Incoming-call ring: a soft two-note chime (A5 then C#6, bell-like decay) every 3 seconds, made on the fly
-/// at the device rate. Dropping the Ringer stops it.
-pub struct Ringer {
-    _stream: cpal::Stream,
-}
-
-impl Ringer {
-    pub fn start(output_name: Option<&str>) -> Option<Ringer> {
-        let host = cpal::default_host();
-        let dev = output_name
-            .and_then(|n| {
-                host.output_devices()
-                    .ok()?
-                    .find(|d| d.name().map(|dn| dn == n).unwrap_or(false))
-            })
-            .or_else(|| host.default_output_device())?;
-        let cfg = dev.default_output_config().ok()?;
-        let rate = cfg.sample_rate().0 as f32;
-        let ch = (cfg.channels() as usize).max(1);
-        let mut n: u64 = 0;
-        let stream = build_output(&dev, &cfg, move |len| {
-            let mut out = vec![0f32; len];
-            for f in 0..len / ch {
-                let v = chime((n as f32 / rate) % 3.0);
-                n += 1;
-                for c in 0..ch {
-                    out[f * ch + c] = v;
-                }
-            }
-            out
-        })
-        .ok()?;
-        stream.play().ok()?;
-        Some(Ringer { _stream: stream })
-    }
-}
-
-/// One ring period (0–3 s): two bell notes with a fundamental and a soft octave, exponential decay.
-fn chime(t: f32) -> f32 {
-    let note = |t: f32, f: f32| {
-        if t < 0.0 || t > 1.2 {
-            return 0.0;
-        }
-        let env = (-t * 4.5).exp() * (t * 200.0).min(1.0); // 5 ms attack, bell decay
-        let w = std::f32::consts::TAU;
-        env * ((w * f * t).sin() * 0.7
-            + (w * 2.0 * f * t).sin() * 0.2
-            + (w * 3.0 * f * t).sin() * 0.1)
-    };
-    0.22 * (note(t, 880.0) + note(t - 0.38, 1108.73))
-}
-
-#[cfg(test)]
-mod ring_tests {
-    #[test]
-    fn chime_is_bounded_and_silent_between_rings() {
-        let mut peak = 0f32;
-        for i in 0..48_000 * 3 {
-            let v = super::chime(i as f32 / 48_000.0);
-            assert!(v.abs() <= 0.45);
-            peak = peak.max(v.abs());
-        }
-        assert!(peak > 0.1, "audible");
-        assert!(super::chime(2.5).abs() < 1e-3, "quiet before the next ring");
     }
 }

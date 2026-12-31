@@ -105,6 +105,21 @@ pub fn tr_dyn(s: &str) -> String {
     if let Some(v) = table.get(s) {
         return v.clone();
     }
+    if let Some(parts) = TEMPLATES
+        .iter()
+        .find_map(|(zh, en)| fill(zh, s).map(|p| (en, p)))
+    {
+        let (en, vals) = parts;
+        return if m == TRAD {
+            to_trad(s)
+        } else {
+            let mut out = en.to_string();
+            for v in vals {
+                out = out.replacen("{}", &v, 1);
+            }
+            out
+        };
+    }
     let mut best: Option<(&String, &String)> = None;
     for (k, v) in table.iter() {
         if k.chars().count() >= 2
@@ -119,6 +134,71 @@ pub fn tr_dyn(s: &str) -> String {
         Some((k, v)) => format!("{}{}", v, rest_of(&s[k.len()..])),
         None => rest_of(s),
     }
+}
+
+/// Engine texts with names or numbers inside (`{}`), and their English.
+const TEMPLATES: &[(&str, &str)] = &[
+    ("已在 {} 接听", "Answered on {}"),
+    ("已在 {} 拒接", "Declined on {}"),
+    (
+        "此分机已在 {} 登录，本机已退出",
+        "This extension signed in on {}; signed out here",
+    ),
+    (
+        "此分机正在 {} 上通话，本机暂时不能拨打",
+        "This extension is in a call on {}; you can't dial from here for now",
+    ),
+    (
+        "这个分机最多同时在 {} 台 {} 设备上登录，请先在其他设备上退出",
+        "This extension can be signed in on at most {} {} devices; sign out on another one first",
+    ),
+    (
+        "这个分机最多同时登录 {} 台设备，请先在其他设备上退出",
+        "This extension can be signed in on at most {} devices; sign out on another one first",
+    ),
+    (
+        "这个分机不允许在 {} 上登录，请联系管理员",
+        "This extension may not sign in on {}; contact the administrator",
+    ),
+];
+
+/// The values in `s` if it has the shape of `template` (each `{}` at least one character).
+fn fill(template: &str, s: &str) -> Option<Vec<String>> {
+    let pieces: Vec<&str> = template.split("{}").collect();
+    let mut rest = s.strip_prefix(pieces[0])?;
+    let mut vals = Vec::new();
+    for (i, p) in pieces.iter().enumerate().skip(1) {
+        let at = if i == pieces.len() - 1 {
+            if !rest.ends_with(p) {
+                return None;
+            }
+            rest.len() - p.len()
+        } else {
+            rest.get(1..)?.find(p)? + 1
+        };
+        if at == 0 {
+            return None;
+        }
+        vals.push(rest[..at].to_string());
+        rest = &rest[at + p.len()..];
+    }
+    Some(vals)
+}
+
+#[test]
+fn templates() {
+    assert_eq!(
+        fill("已在 {} 接听", "已在 HUAWEI Mate 60 接听"),
+        Some(vec!["HUAWEI Mate 60".to_string()])
+    );
+    assert_eq!(
+        fill(
+            "这个分机最多同时在 {} 台 {} 设备上登录，请先在其他设备上退出",
+            "这个分机最多同时在 2 台 Android 设备上登录，请先在其他设备上退出"
+        ),
+        Some(vec!["2".into(), "Android".into()])
+    );
+    assert_eq!(fill("已在 {} 接听", "对方挂断"), None);
 }
 
 /// Engine-originated phrases that reach the UI only as dynamic text. Listed here so the generator

@@ -97,6 +97,37 @@ def cmd_sums(a):
     print("\n".join(out))
 
 
+ARCH = {"amd64": "x64", "x86_64": "x64", "x64": "x64", "i386": "x86", "i686": "x86", "x86": "x86",
+        "arm64": "arm64", "aarch64": "arm64"}
+
+
+def cmd_manifest(a):
+    """update.json for the app's online update (app/src/updater.rs): one entry per installer."""
+    import json
+    import re
+    files = []
+    for n in sorted(os.listdir(a.dir)):
+        path = os.path.join(a.dir, n)
+        m = (re.fullmatch(r"LineFacet-Desktop_[0-9.]+_windows-(x64|x86|arm64)-setup\.exe", n)
+             or re.fullmatch(r"LineFacet-Desktop_[0-9.]+_(amd64|i386|arm64)\.deb", n)
+             or re.fullmatch(r"LineFacet-Desktop_[0-9.]+_(x86_64|i686|aarch64)\.rpm", n))
+        if not m:
+            continue
+        kind = "setup" if n.endswith(".exe") else n.rsplit(".", 1)[1]
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        files.append({"platform": "windows" if kind == "setup" else "linux", "arch": ARCH[m.group(1)], "kind": kind,
+                      "name": n, "size": os.path.getsize(path), "sha256": h.hexdigest()})
+    if not files:
+        fail(f"{a.dir} 里没有安装包")
+    doc = {"schema": 1, "version": parse(a.version) and a.version, "notes": a.notes.replace("\\n", "\n"), "files": files}
+    with open(os.path.join(a.dir, "update.json"), "w", encoding="utf-8", newline="\n") as f:
+        json.dump(doc, f, ensure_ascii=False, indent=1)
+    print(f"update.json: {len(files)} 个安装包")
+
+
 def main():
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -107,6 +138,8 @@ def main():
     n.add_argument("--notes", required=True); n.add_argument("--out", required=True)
     n.set_defaults(fn=cmd_notes)
     h = sub.add_parser("sums"); h.add_argument("dir"); h.set_defaults(fn=cmd_sums)
+    m = sub.add_parser("manifest"); m.add_argument("dir"); m.add_argument("--version", required=True)
+    m.add_argument("--notes", default=""); m.set_defaults(fn=cmd_manifest)
     a = p.parse_args()
     a.fn(a)
 
