@@ -17,6 +17,10 @@ use crate::files::FileClient;
 use crate::i18n::tr;
 use crate::records::{self, CallRec, Contact, Msg};
 
+#[path = "chat.rs"]
+mod chat;
+#[path = "extras.rs"]
+mod extras;
 #[path = "more.rs"]
 mod more;
 #[path = "ui.rs"]
@@ -254,6 +258,10 @@ struct App {
     open_terms_login: bool,
     /// Everything added for parity with the phone (more.rs).
     x: more::Extra,
+    /// Attachments, voice messages and groups (chat.rs).
+    c: chat::ChatX,
+    /// The rest of the phone's features (extras.rs).
+    e: extras::ExtrasX,
     // runtime
     worker: Option<(Sender<Command>, Receiver<Event>)>,
     log: Vec<String>,
@@ -358,6 +366,8 @@ impl Default for App {
             enter_pressed: false,
             open_terms_login: false,
             x: more::Extra::default(),
+            c: Default::default(),
+            e: Default::default(),
             worker: None,
             log: Vec::new(),
             dial: String::new(),
@@ -470,7 +480,9 @@ impl App {
     }
 
     fn note(&mut self, s: impl Into<String>) {
-        self.log.push(s.into());
+        let s = s.into();
+        extras::log_line(&s);
+        self.log.push(s);
         if self.log.len() > 200 {
             self.log.remove(0);
         }
@@ -537,6 +549,7 @@ impl App {
 
     /// Everything that ends a call locally or remotely: media down, state cleared.
     fn end_call(&mut self, reason: String) {
+        self.next_backdrop();
         self.ringer = None;
         self.x.ringback = None;
         self.x.on_hold = false;
@@ -596,15 +609,20 @@ impl App {
                     .collect::<String>()
             };
             let name = format!(
-                "{}-{}-{}.wav",
+                "{}-{}-{}",
                 records::stamp(self.call_at.max(1)),
                 safe(&caller),
                 safe(&callee)
             );
-            crate::media::finish_recording(dir, crate::paths::sub("recordings").join(name));
+            let format = self.x.prefs.record_format.clone();
+            crate::media::finish_recording(dir, crate::paths::sub("recordings").join(name), format);
         }
         self.x.recording = false;
         self.video = None;
+        self.x.video_send = false;
+        self.x.video_recv = false;
+        self.remote_tex = None;
+        self.local_tex = None;
         self.audio_remote = None;
         self.video_remote = None;
         *self.remote_slot.lock().unwrap() = None;
@@ -743,14 +761,45 @@ impl App {
 
     /// Rich controls (emoji, stickers, file send) are shown only when the server has file SMS on AND
     /// `/v1/numbers/{peer}` reported files:true for exactly the current recipient.
+    /// Our account is a SIP extension (short number), not an outside line.
+    pub(super) fn own_extension(&self) -> bool {
+        crate::groups::extension(&self.user)
+    }
+
+    /// Both ends are SIP extensions: emoji, attachments, voice messages and groups. With an outside number
+    /// there is only plain text.
+    /// (server docs 群组短信 §1, 文件短信 §1): only between SIP extensions, only while registered; until the
+    /// server has said the other number is an extension, everything stays hidden.
+    pub(super) fn extension_chat(&mut self) -> bool {
+        if !self.own_extension() || !self.x.registered || self.sms_to.is_empty() {
+            return false;
+        }
+        if self.sms_to.starts_with(crate::groups::PREFIX) {
+            return true;
+        }
+        let peer = self.sms_to.trim().to_string();
+        match self.peer_extension(&peer) {
+            Some(Some(yes)) => yes,
+            // the server could not answer op=number: the file service's answer (files:true), if any
+            Some(None) => self.file_base.is_some() && self.rich_enabled(),
+            None => false,
+        }
+    }
+
     fn rich_enabled(&self) -> bool {
-        self.file_base.is_some()
+        self.own_extension()
+            && self.x.registered
+            && self.file_base.is_some()
             && matches!(&*self.peer_ok.lock().unwrap(), Some((n, true)) if *n == self.sms_to)
     }
 
     /// When the recipient changes, ask the server whether it accepts files (off the UI thread).
     fn check_peer(&mut self) {
-        if self.file_base.is_none() || self.sms_to.is_empty() || self.sms_to == self.checked_peer {
+        if self.file_base.is_none()
+            || self.sms_to.is_empty()
+            || self.sms_to.starts_with(crate::groups::PREFIX)
+            || self.sms_to == self.checked_peer
+        {
             return;
         }
         self.checked_peer = self.sms_to.clone();
@@ -769,114 +818,58 @@ impl App {
     /// Pick a file, upload it (that is also the server audit copy), then send the SIP file message.
     fn send_file_dialog(&mut self) {
         let peer = self.sms_to.clone();
-        let Some(base) = self.file_base.clone() else {
+        let Some(up) = self.uploader(&peer) else {
             return;
         };
         let Some(path) = rfd::FileDialog::new().pick_file() else {
             return;
         };
-        let (user, pass) = (self.user.clone(), self.pass.clone());
-        let tx = self.worker.as_ref().map(|(t, _)| t.clone());
         let log = self.file_log.clone();
         std::thread::spawn(move || {
             let mut name = path
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "file".into());
-            // Shrink pictures (JPEG) and, when the system ffmpeg is available, videos too; otherwise send as-is.
-            let read_original =
-                |log: &std::sync::Arc<std::sync::Mutex<Vec<String>>>| match std::fs::read(&path) {
-                    Ok(b) => Some(b),
-                    Err(e) => {
-                        log.lock()
-                            .unwrap()
-                            .push(format!("{}{e}", tr("读取文件失败：")));
-                        None
-                    }
-                };
-            let bytes = if crate::mediaprep::is_image(&name) {
+            let read_original = || match std::fs::read(&path) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    log.lock()
+                        .unwrap()
+                        .push(format!("{}{e}", tr("读取文件失败：")));
+                    None
+                }
+            };
+            // Shrink pictures (JPEG) and, when the system ffmpeg is available, videos too; otherwise as-is.
+            let (bytes, kind) = if crate::mediaprep::is_image(&name) {
                 match crate::mediaprep::image_jpeg(&path) {
                     Some(jpg) => {
                         name = crate::mediaprep::with_ext(&name, "jpg");
-                        jpg
+                        (Some(jpg), "image")
                     }
-                    None => match read_original(&log) {
-                        Some(b) => b,
-                        None => return,
-                    },
+                    None => (read_original(), "image"),
                 }
             } else if crate::mediaprep::is_video(&name) {
-                match crate::mediaprep::video_ffmpeg(&path) {
-                    Some(out) => {
-                        let data = std::fs::read(&out).ok();
-                        let _ = std::fs::remove_file(&out);
-                        match data {
-                            Some(b) => {
-                                name = crate::mediaprep::with_ext(&name, "mp4");
-                                b
-                            }
-                            None => match read_original(&log) {
-                                Some(b) => b,
-                                None => return,
-                            },
-                        }
+                let small = crate::mediaprep::video_ffmpeg(&path).and_then(|out| {
+                    let d = std::fs::read(&out).ok();
+                    let _ = std::fs::remove_file(&out);
+                    d
+                });
+                match small {
+                    Some(b) => {
+                        name = crate::mediaprep::with_ext(&name, "mp4");
+                        (Some(b), "video")
                     }
-                    None => match read_original(&log) {
-                        Some(b) => b,
-                        None => return,
-                    },
+                    None => (read_original(), "video"),
                 }
             } else {
-                match read_original(&log) {
-                    Some(b) => b,
-                    None => return,
-                }
+                let lower = name.to_lowercase();
+                let audio = [".mp3", ".m4a", ".wav", ".aac", ".ogg", ".amr", ".flac"]
+                    .iter()
+                    .any(|e| lower.ends_with(e));
+                (read_original(), if audio { "audio" } else { "file" })
             };
-            let mut c = FileClient::new(base, user, pass);
-            c.login();
-            match c.upload(&name, &bytes) {
-                Ok(info) => {
-                    if let Some(tx) = tx {
-                        let _ = tx.send(Command::SendFile {
-                            target: peer.clone(),
-                            id: info.id,
-                            tag: String::new(),
-                        });
-                    }
-                    log.lock().unwrap().push(format!(
-                        "{}{name}{}{peer}",
-                        tr("已发送文件 "),
-                        tr(" 给 ")
-                    ));
-                }
-                Err(e) => log.lock().unwrap().push(format!("{}{e}", tr("上传失败："))),
-            }
-        });
-    }
-
-    /// Download a received file to ./downloads (original fetched from the server on demand).
-    fn download_file(&self, id: String, name: String) {
-        let Some(base) = self.file_base.clone() else {
-            return;
-        };
-        let (user, pass) = (self.user.clone(), self.pass.clone());
-        let log = self.file_log.clone();
-        std::thread::spawn(move || {
-            let mut c = FileClient::new(base, user, pass);
-            c.login();
-            match c.download(&id) {
-                Ok(b) => {
-                    let p = crate::paths::downloads().join(safe_name(&name));
-                    match std::fs::write(&p, &b) {
-                        Ok(_) => {
-                            log.lock()
-                                .unwrap()
-                                .push(format!("{}{}", tr("已下载到 "), p.display()))
-                        }
-                        Err(e) => log.lock().unwrap().push(format!("{}{e}", tr("保存失败："))),
-                    }
-                }
-                Err(e) => log.lock().unwrap().push(format!("{}{e}", tr("下载失败："))),
+            if let Some(b) = bytes {
+                up.run(&name, &b, kind);
             }
         });
     }
@@ -928,49 +921,33 @@ impl App {
     }
 
     /// Send a favorited sticker: reuse the server copy if it still exists, else re-upload the stored bytes.
-    fn send_sticker(&self, id: String, name: String) {
+    fn send_sticker(&mut self, id: String, name: String) {
         let peer = self.sms_to.clone();
-        let Some(base) = self.file_base.clone() else {
-            return;
-        };
         if peer.is_empty() {
             return;
         }
-        let (user, pass) = (self.user.clone(), self.pass.clone());
-        let tx = self.worker.as_ref().map(|(t, _)| t.clone());
+        let Some(up) = self.uploader(&peer) else {
+            return;
+        };
         let log = self.file_log.clone();
         std::thread::spawn(move || {
-            let mut c = FileClient::new(base, user, pass);
-            c.login();
-            let send_id = match c.info(&id) {
-                Some(_) => id.clone(),
-                None => {
-                    let bytes = std::fs::read(stickers_dir().join(&id)).unwrap_or_default();
-                    if bytes.is_empty() {
-                        log.lock().unwrap().push(tr("该表情已失效"));
-                        return;
+            let bytes = std::fs::read(stickers_dir().join(&id)).unwrap_or_default();
+            let mut c = up.client();
+            // server doc 文件短信 §3: only a file still in its original state is sent again by id; a
+            // compacted one is uploaded again from our copy (when there is none, it still goes by id)
+            match c.info(&id).filter(|i| {
+                i.state != "gone"
+                    && (i.state.is_empty() || i.state == "original" || bytes.is_empty())
+            }) {
+                Some(info) => {
+                    if !bytes.is_empty() {
+                        chat::keep_sent(&id, &bytes);
                     }
-                    match c.upload(&name, &bytes) {
-                        Ok(i) => i.id,
-                        Err(e) => {
-                            log.lock()
-                                .unwrap()
-                                .push(format!("{}{e}", tr("表情发送失败：")));
-                            return;
-                        }
-                    }
+                    up.announce((id.clone(), name.clone(), "image".into(), info.size));
                 }
-            };
-            if let Some(tx) = tx {
-                let _ = tx.send(Command::SendFile {
-                    target: peer.clone(),
-                    id: send_id,
-                    tag: String::new(),
-                });
+                None if bytes.is_empty() => log.lock().unwrap().push(tr("该表情已失效")),
+                None => up.run(&name, &bytes, "image"),
             }
-            log.lock()
-                .unwrap()
-                .push(format!("{}{peer}", tr("已发送表情给 ")));
         });
     }
 
@@ -1015,6 +992,7 @@ impl App {
         for e in events {
             match e {
                 Event::Registered { files, conference } => {
+                    self.x.registered = true;
                     self.conf_caps = conference;
                     self.upgrade = None;
                     self.x.reg_error.clear();
@@ -1036,6 +1014,7 @@ impl App {
                     });
                 }
                 Event::RegisterFailed(c) => {
+                    self.x.registered = false;
                     self.register_failed(c);
                 }
                 Event::Ringing => {
@@ -1044,6 +1023,16 @@ impl App {
                     self.start_ringback();
                 }
                 Event::Connected { audio, video } => {
+                    if std::mem::take(&mut self.x.video_waiting) {
+                        match &video {
+                            None => self.note(tr("对方未同意打开视频，继续语音通话")), // m=video 0
+                            // declined (recvonly): the other side sees us, we do not see it
+                            Some(v) if !v.recv => {
+                                self.note(tr("对方没有打开视频：对方能看到你，你看不到对方"))
+                            }
+                            Some(_) => {}
+                        }
+                    }
                     self.in_call = true;
                     self.dialing = false;
                     self.ringer = None;
@@ -1115,6 +1104,18 @@ impl App {
                     match &video {
                         Some(v) => {
                             let vep = format!("{}:{}", v.remote.host, v.remote.port).parse().ok();
+                            let was_recv = self.x.video_recv;
+                            self.x.video_send = v.send;
+                            self.x.video_recv = v.recv;
+                            if !v.recv {
+                                // the other side closed (or never opened) its camera: no stale picture
+                                *self.remote_slot.lock().unwrap() = None;
+                                self.remote_tex = None;
+                            } else if !was_recv {
+                                if let Some(vc) = &self.video {
+                                    vc.request_keyframe();
+                                }
+                            }
                             if self.video.is_none() || self.video_remote != vep {
                                 self.video = None;
                                 if let Some(ep) = vep {
@@ -1124,21 +1125,33 @@ impl App {
                                         self.remote_slot.clone(),
                                         self.local_slot.clone(),
                                         keys_of(v),
+                                        v.send,
                                     ) {
                                         Ok(vc) => {
-                                            self.camera_off = false;
+                                            self.camera_off = !v.send;
                                             self.video = Some(vc);
                                         }
                                         Err(e) => self.note(format!("{}{e}", tr("视频启动失败："))),
                                     }
                                 }
                                 self.video_remote = vep;
+                            } else if let Some(vc) = &self.video {
+                                // our camera follows whether we send: closed → its light goes off
+                                vc.set_camera_off(!v.send);
+                                self.camera_off = !v.send;
+                            }
+                            if !v.send {
+                                *self.local_slot.lock().unwrap() = None;
                             }
                         }
                         None => {
-                            // peer dropped video (or we did): stop the local video stream
+                            // nobody sends a picture any more: back to the voice screen
                             self.video = None;
                             self.video_remote = None;
+                            self.x.video_send = false;
+                            self.x.video_recv = false;
+                            *self.remote_slot.lock().unwrap() = None;
+                            self.remote_tex = None;
                         }
                     }
                 }
@@ -1199,6 +1212,9 @@ impl App {
                     self.incoming = Some(Incoming { from, video });
                 }
                 Event::Ended(r) => {
+                    self.x.video_waiting = false;
+                    self.x.video_retry = None;
+                    self.x.video_ask = None;
                     let r = crate::i18n::tr_dyn(&r);
                     if self.x.failed_prompt.is_some() && (self.dialing || self.in_call) {
                         // keep the call screen with the reason while the prompt speaks
@@ -1261,18 +1277,32 @@ impl App {
                             tr("字节")
                         ));
                         let read = self.page == Page::Sms && self.chat_peer == from;
+                        let at = if info.time > 1_500_000_000 && info.time < 4_000_000_000 {
+                            info.time
+                        } else {
+                            records::unix_now()
+                        };
+                        // a voice message keeps its length in the (never shown) name, like our own
+                        let name = match (info.voice, info.duration) {
+                            (true, Some(d)) => {
+                                let ext = info
+                                    .name
+                                    .rsplit('.')
+                                    .next()
+                                    .filter(|e| e.len() <= 4)
+                                    .unwrap_or("m4a");
+                                format!("voice-{at}-{}s.{ext}", d.max(1))
+                            }
+                            _ => info.name.clone(),
+                        };
                         self.messages.push(Msg {
                             peer: from.clone(),
                             me: false,
-                            at: records::unix_now(),
+                            at,
                             text: String::new(),
-                            file: Some((
-                                info.id.clone(),
-                                info.name.clone(),
-                                info.kind.clone(),
-                                info.size,
-                            )),
+                            file: Some((info.id.clone(), name, info.kind.clone(), info.size)),
                             read,
+                            voice: info.voice,
                             ..Default::default()
                         });
                         self.messages_dirty = true;
@@ -1282,6 +1312,12 @@ impl App {
                         }
                     }
                 }
+                Event::Group {
+                    from,
+                    body,
+                    sent,
+                    at,
+                } => self.on_group(from, body, sent, at),
                 other => self.more_event(other),
             }
         }
@@ -1336,6 +1372,19 @@ impl eframe::App for App {
         self.frame_extras(ctx);
         self.ui(ctx);
         self.guide_overlay(ctx);
+        self.video_ask_card(ctx);
+        if let Some((at, 1)) = self.x.video_retry {
+            if !self.in_call || self.video.is_some() {
+                self.x.video_retry = None;
+            } else if at.elapsed().as_millis() >= 1500 {
+                self.x.video_retry = Some((at, 2));
+                self.send(Command::AddVideo { video: 40002 });
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
+        self.chat_frame(ctx);
+        self.extras_frame(ctx);
 
         // Event-driven wake: poll the worker a few times a second while connected (keeps idle CPU low).
         if self.worker.is_some() {

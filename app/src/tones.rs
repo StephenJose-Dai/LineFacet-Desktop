@@ -189,6 +189,9 @@ pub fn label(kind: Kind, id: &str) -> String {
     if id == "silent" {
         return "无声".into();
     }
+    if let Some(f) = id.strip_prefix("file:") {
+        return imported_name(f);
+    }
     id.strip_prefix("builtin:")
         .and_then(|n| n.parse::<usize>().ok())
         .and_then(|n| names(kind).get(n))
@@ -337,6 +340,13 @@ impl Player {
 
     /// The chosen ringtone / message tone / waiting tone. None for "silent" or without a sound device.
     pub fn tone(output: Option<&str>, kind: Kind, id: &str, looped: bool) -> Option<Player> {
+        if let Some(f) = id.strip_prefix("file:") {
+            if let Some(p) = imported(f) {
+                return Self::start(output, p, looped, 0.9);
+            }
+            // the file is gone: fall back to the first built-in sound
+            return Self::start(output, sound(file_for(kind, "builtin:0")?)?, looped, 0.9);
+        }
         Self::start(output, sound(file_for(kind, id)?)?, looped, 0.9)
     }
 
@@ -486,4 +496,118 @@ pub fn wav(bytes: &[u8]) -> Option<Pcm> {
         pos = body + size + (size & 1);
     }
     None
+}
+
+/// Any audio file we may meet: WAV (ours), MP3 (recordings), M4A/AAC (phone voice and audio messages,
+/// imported ringtones). Mixed down to mono 16-bit at the file's own rate.
+pub fn decode_any(bytes: &[u8]) -> Option<Pcm> {
+    if let Some(p) = wav(bytes) {
+        return Some(p);
+    }
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::DecoderOptions;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+    let cursor = std::io::Cursor::new(bytes.to_vec());
+    let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
+    let probed = symphonia::default::get_probe()
+        .format(
+            &Hint::new(),
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .ok()?;
+    let mut format = probed.format;
+    let track = format.default_track()?.clone();
+    let mut dec = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .ok()?;
+    let mut rate = track.codec_params.sample_rate.unwrap_or(8000);
+    let mut out: Vec<i16> = Vec::new();
+    while let Ok(packet) = format.next_packet() {
+        if packet.track_id() != track.id {
+            continue;
+        }
+        let Ok(decoded) = dec.decode(&packet) else {
+            continue;
+        };
+        let spec = *decoded.spec();
+        rate = spec.rate;
+        let ch = spec.channels.count().max(1);
+        let mut buf = SampleBuffer::<i16>::new(decoded.capacity() as u64, spec);
+        buf.copy_interleaved_ref(decoded);
+        for frame in buf.samples().chunks(ch) {
+            let sum: i32 = frame.iter().map(|v| *v as i32).sum();
+            out.push((sum / ch as i32) as i16);
+        }
+        if out.len() > rate as usize * 60 * 30 {
+            break; // half an hour is enough for anything played here
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(Pcm { rate, samples: out })
+    }
+}
+
+// ---------------------------------------------------------------- imported sounds (this device only)
+
+pub fn imported_dir() -> std::path::PathBuf {
+    let d = crate::paths::data_dir().join("tones");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+/// Sounds the user added from files, as (id, name). They stay on this device (like on the phone).
+pub fn imported_list() -> Vec<(String, String)> {
+    let mut v: Vec<(String, String)> = std::fs::read_dir(imported_dir())
+        .map(|d| {
+            d.flatten()
+                .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
+                .map(|f| (format!("file:{f}"), imported_name(&f)))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort_by(|a, b| a.1.cmp(&b.1));
+    v
+}
+
+fn imported_name(file: &str) -> String {
+    // "<8 hex>-<original name>"
+    file.split_once('-')
+        .map(|(_, n)| n)
+        .unwrap_or(file)
+        .to_string()
+}
+
+fn imported(file: &str) -> Option<Arc<Pcm>> {
+    if file.contains(['/', '\\']) || file.starts_with('.') {
+        return None;
+    }
+    let b = std::fs::read(imported_dir().join(file)).ok()?;
+    decode_any(&b).map(Arc::new)
+}
+
+/// Copy an audio file into the imported sounds; returns its id, or None when it cannot be played.
+pub fn import(path: &std::path::Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    decode_any(&bytes)?;
+    let name: String = path
+        .file_name()?
+        .to_string_lossy()
+        .chars()
+        .filter(|c| !c.is_control() && !"/\\:*?\"<>|".contains(*c))
+        .collect();
+    let mut r = [0u8; 4];
+    let _ = getrandom::getrandom(&mut r);
+    let file = format!(
+        "{}-{name}",
+        r.iter().map(|x| format!("{x:02x}")).collect::<String>()
+    );
+    std::fs::write(imported_dir().join(&file), bytes).ok()?;
+    Some(format!("file:{file}"))
 }

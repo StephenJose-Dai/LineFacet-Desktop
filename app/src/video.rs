@@ -31,13 +31,15 @@ impl VideoCall {
         remote_frame: FrameSlot,
         local_frame: FrameSlot,
         keys: Keys,
+        camera_on: bool,
     ) -> std::io::Result<VideoCall> {
         let sock = UdpSocket::bind(format!("0.0.0.0:{local_port}"))
             .or_else(|_| UdpSocket::bind("0.0.0.0:0"))?;
         sock.connect(remote)?;
         sock.set_read_timeout(Some(Duration::from_millis(100)))?;
         let stop = Arc::new(AtomicBool::new(false));
-        let camera_off = Arc::new(AtomicBool::new(false));
+        // the camera opens only while we send our picture (we may only receive the other side's)
+        let camera_off = Arc::new(AtomicBool::new(!camera_on));
         let tx = keys.map(|(local, _)| Srtp::new(&local).unwrap());
         let rx = keys.map(|(_, remote)| Srtp::new(&remote).unwrap());
         // Keyframe request from the peer (RTCP PLI/FIR) -> force an IDR before the next encode.
@@ -140,13 +142,12 @@ fn capture_encode_loop(
 
     let format = RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
     let mut cam = Camera::new(CameraIndex::Index(0), format).map_err(|e| e.to_string())?;
-    cam.open_stream().map_err(|e| e.to_string())?;
     let mut enc = Encoder::new().map_err(|e| e.to_string())?;
 
     let mut seq: u16 = 0;
     let mut ts: u32 = 0;
     let ssrc = 0x4C46_0002;
-    let mut streaming = true;
+    let mut streaming = false; // opened below only while the camera is on
     while !stop.load(Ordering::Relaxed) {
         // Camera off: stop the camera stream (so its light goes off) and send nothing; the peer still reaches us.
         if camera_off.load(Ordering::Relaxed) {

@@ -37,10 +37,21 @@ pub enum Command {
         target: String,
         id: String,
         tag: String,
+        /// a voice message: `{"id":…,"voice":true}`
+        voice: bool,
+    },
+    /// A group action (`{"op":…}`) to sip:groups@server; the answer comes back as `Event::GroupAnswer` with `tag`.
+    Group {
+        body: String,
+        tag: String,
     },
     AddVideo {
         video: u16,
     },
+    /// The user's answer to the peer's video request.
+    AnswerVideo(bool),
+    /// Withdraw our video request while the other side is asked (CANCEL).
+    CancelVideo,
     DropVideo,
     Hold(bool),
     Dtmf(char),
@@ -172,6 +183,14 @@ pub fn spawn(
                         Some(tag) => Event::MessageResult { id: tag, code },
                         None => continue,
                     },
+                    Event::GroupAnswer { id, code, body } => match tags.remove(&id) {
+                        Some(tag) => Event::GroupAnswer {
+                            id: tag,
+                            code,
+                            body,
+                        },
+                        None => continue,
+                    },
                     other => other,
                 };
                 if etx.send(e).is_err() {
@@ -199,12 +218,23 @@ pub fn spawn(
                         let id = d.sms(&target, &text);
                         tags.insert(id, tag);
                     }
-                    Command::SendFile { target, id, tag } => {
-                        let mid = d.send_file(&target, &id);
+                    Command::SendFile {
+                        target,
+                        id,
+                        tag,
+                        voice,
+                    } => {
+                        let mid = d.send_file(&target, &id, voice);
+                        tags.insert(mid, tag);
+                    }
+                    Command::Group { body, tag } => {
+                        let mid = d.group_request(&body);
                         tags.insert(mid, tag);
                     }
                     Command::AddVideo { video } => d.add_video(video),
+                    Command::AnswerVideo(yes) => d.answer_video(yes),
                     Command::DropVideo => d.drop_video(),
+                    Command::CancelVideo => d.cancel_video(),
                     Command::Hold(on) => d.hold(on),
                     Command::Dtmf(c) => d.dtmf(c),
                     Command::DialConference { target, video } => d.dial_conference(&target, video),

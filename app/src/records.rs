@@ -169,6 +169,21 @@ pub struct Msg {
     pub tag: String,
     /// 0 = delivered (or received), 1 = sending, 2 = not delivered (red, can be resent).
     pub state: u8,
+    /// In a group (`peer` is "group:<id>"): who wrote it, whether it mentions us, whether it is a change
+    /// (member added, renamed…) shown as a grey line, the message id shared by all members, and why it did
+    /// not reach everybody.
+    pub from: String,
+    pub mention: bool,
+    pub event: bool,
+    pub mid: String,
+    pub note: String,
+    /// In a group: the server's sequence number (0 = not accepted yet), the quoted message ("name：text"),
+    /// recalled (the content is gone, "已撤回" shows).
+    pub seq: u64,
+    pub reply: String,
+    pub recalled: bool,
+    /// The attachment is a voice message (`"voice": true`).
+    pub voice: bool,
 }
 
 pub fn load_messages() -> Vec<Msg> {
@@ -187,6 +202,15 @@ pub fn load_messages() -> Vec<Msg> {
                         .map(|f| (s(f, "id"), s(f, "name"), s(f, "kind"), n(f, "size"))),
                     read: v.get("read").and_then(|x| x.as_bool()).unwrap_or(true),
                     tag: String::new(),
+                    from: s(v, "from"),
+                    mention: b(v, "mention"),
+                    event: b(v, "event"),
+                    mid: s(v, "mid"),
+                    note: s(v, "note"),
+                    seq: n(v, "seq"),
+                    reply: s(v, "reply"),
+                    recalled: b(v, "recalled"),
+                    voice: b(v, "voice"),
                     // still "sending" when the app closed: it never got its answer
                     state: match n(v, "state") {
                         0 => 0,
@@ -212,7 +236,9 @@ pub fn save_messages(m: &mut Vec<Msg>) {
                 .as_ref()
                 .map(|(id, name, kind, size)| json!({"id": id, "name": name, "kind": kind, "size": size}))
                 .unwrap_or(Value::Null);
-            json!({"peer": x.peer, "me": x.me, "at": x.at, "text": x.text, "file": file, "read": x.read, "state": x.state})
+            json!({"peer": x.peer, "me": x.me, "at": x.at, "text": x.text, "file": file, "read": x.read, "state": x.state,
+                   "from": x.from, "mention": x.mention, "event": x.event, "mid": x.mid, "note": x.note,
+                   "seq": x.seq, "reply": x.reply, "recalled": x.recalled, "voice": x.voice})
         })
         .collect();
     write("messages.json", &Value::Array(arr));
@@ -235,6 +261,8 @@ pub struct Contact {
     /// Own ringtone and waiting tone ("" = the general setting), like on the phone.
     pub ring: String,
     pub wait: String,
+    /// Picture file in data/avatars ("" = the first letter of the name).
+    pub photo: String,
 }
 
 pub fn load_contacts() -> Vec<Contact> {
@@ -262,6 +290,7 @@ pub fn load_contacts() -> Vec<Contact> {
                     birthday: s(v, "birthday"),
                     ring: s(v, "ring"),
                     wait: s(v, "wait"),
+                    photo: s(v, "photo"),
                 })
                 .filter(|c| !c.name.is_empty())
                 .collect()
@@ -275,7 +304,7 @@ pub fn save_contacts(c: &[Contact]) {
         .map(|x| {
             json!({"name": x.name, "numbers": x.numbers, "company": x.company, "note": x.note,
                        "title": x.title, "email": x.email, "address": x.address, "blog": x.blog,
-                       "birthday": x.birthday, "ring": x.ring, "wait": x.wait})
+                       "birthday": x.birthday, "ring": x.ring, "wait": x.wait, "photo": x.photo})
         })
         .collect();
     write("contacts.json", &Value::Array(arr));

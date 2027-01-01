@@ -122,6 +122,19 @@ pub fn video_ffmpeg(path: &Path) -> Option<std::path::PathBuf> {
 }
 
 /// Decode arbitrary image bytes (e.g. a preview) to (width, height, rgba) for an egui texture.
+/// Decoded and shrunk so the longer side is at most `max` pixels (thumbnails, the picture viewer).
+pub fn decode_rgba_max(bytes: &[u8], max: u32) -> Option<(usize, usize, Vec<u8>)> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let img = if img.width().max(img.height()) > max {
+        img.thumbnail(max, max)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+    Some((w, h, rgba.into_raw()))
+}
+
 pub fn decode_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     let img = image::load_from_memory(bytes).ok()?;
     let rgba = img.to_rgba8();

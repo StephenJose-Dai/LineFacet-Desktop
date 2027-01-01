@@ -41,6 +41,10 @@ pub struct AudioCall {
     stop: Arc<AtomicBool>,
     muted: Arc<AtomicBool>, // send silence instead of the microphone (RTP keeps flowing for NAT)
     recording: Arc<AtomicBool>, // write both directions to record_dir (can start/stop mid-call)
+    /// Loudness of our voice and of the other side (0–1000), for the voice bars while the call screen is
+    /// folded away.
+    pub level_in: Arc<std::sync::atomic::AtomicU32>,
+    pub level_out: Arc<std::sync::atomic::AtomicU32>,
     // cpal streams are not Send on every platform, so they are owned here on the GUI thread and
     // dropped (which stops them) when the call ends.
     _streams: Vec<cpal::Stream>,
@@ -102,14 +106,22 @@ impl AudioCall {
 
         // Keep the streams alive for the call; stop() drops the AudioCall which drops them.
         let mut streams: Vec<cpal::Stream> = Vec::new();
+        let level_in = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let level_out = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let peak =
+            |v: &[i16]| v.iter().map(|x| x.unsigned_abs() as u32).max().unwrap_or(0) * 1000 / 32768;
 
         if let Some(dev) = output {
             if let Ok(cfg) = dev.default_output_config() {
                 let dev_rate = cfg.sample_rate().0;
                 let ch = cfg.channels() as usize;
                 let pb = playback.clone();
+                let lo = level_out.clone();
                 let s = build_output(&dev, &cfg, move |out_len| {
-                    pull_playback(&pb, out_len, dev_rate, ch)
+                    let out = pull_playback(&pb, out_len, dev_rate, ch);
+                    let p = out.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    lo.store((p * 1000.0) as u32, Ordering::Relaxed);
+                    out
                 });
                 if let Ok(s) = s {
                     let _ = s.play();
@@ -120,7 +132,9 @@ impl AudioCall {
         if let Some(dev) = input {
             if let Ok(cfg) = dev.default_input_config() {
                 let cap = capture.clone();
+                let li = level_in.clone();
                 let s = build_input(&dev, &cfg, move |mono8k| {
+                    li.store(peak(&mono8k), Ordering::Relaxed);
                     let mut q = cap.lock().unwrap();
                     for s in mono8k {
                         q.push_back(s);
@@ -248,6 +262,8 @@ impl AudioCall {
             stop,
             muted,
             recording,
+            level_in,
+            level_out,
             _streams: streams,
         })
     }
@@ -275,7 +291,9 @@ impl Drop for AudioCall {
 
 /// After the call: mix `send.wav` and `recv.wav` of `dir` into one file `out` (both sides, like the
 /// phone's recordings) and remove the parts. Runs on a worker thread; waits for the writers to close.
-pub fn finish_recording(dir: std::path::PathBuf, out: std::path::PathBuf) {
+/// Both directions mixed into one file, plus each side on its own (“-我方”, “-对方”), like the phone:
+/// `base` is the path without extension; `format` is wav or mp3 (MP3 falls back to WAV if encoding fails).
+pub fn finish_recording(dir: std::path::PathBuf, base: std::path::PathBuf, format: String) {
     thread::spawn(move || {
         thread::sleep(Duration::from_millis(400));
         let read = |name: &str| -> Vec<i16> {
@@ -288,23 +306,49 @@ pub fn finish_recording(dir: std::path::PathBuf, out: std::path::PathBuf) {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }
-        let spec = hound::WavSpec {
-            channels: 1,
-            sample_rate: RATE,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-        if let Ok(mut w) = hound::WavWriter::create(&out, spec) {
-            for i in 0..a.len().max(b.len()) {
+        let mixed: Vec<i16> = (0..a.len().max(b.len()))
+            .map(|i| {
                 let v =
                     a.get(i).copied().unwrap_or(0) as i32 + b.get(i).copied().unwrap_or(0) as i32;
-                let _ = w.write_sample(v.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+                v.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+            })
+            .collect();
+        let write = |suffix: &str, s: &[i16]| -> bool {
+            let name = base
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let stem = base.with_file_name(format!("{name}{suffix}"));
+            if format == "mp3" {
+                if let Some(m) = crate::mp3::encode(s, RATE, 32) {
+                    return std::fs::write(stem.with_extension("mp3"), m).is_ok();
+                }
             }
-            if w.finalize().is_ok() {
-                let _ = std::fs::remove_dir_all(&dir);
-            }
+            write_wav(&stem.with_extension("wav"), s)
+        };
+        let ok = write("", &mixed) & write("-我方", &a) & write("-对方", &b);
+        if ok {
+            let _ = std::fs::remove_dir_all(&dir);
         }
     });
+}
+
+pub fn write_wav(path: &std::path::Path, s: &[i16]) -> bool {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    match hound::WavWriter::create(path, spec) {
+        Ok(mut w) => {
+            for v in s {
+                let _ = w.write_sample(*v);
+            }
+            w.finalize().is_ok()
+        }
+        Err(_) => false,
+    }
 }
 
 /// Linear resample a mono signal from `from` Hz to `to` Hz.
@@ -350,6 +394,27 @@ fn pull_playback(
     }
     out
 }
+
+/// Microphone capture as 8 kHz mono samples (voice messages). None when there is no usable microphone.
+pub fn capture<F>(input: Option<&str>, sink: F) -> Option<cpal::Stream>
+where
+    F: FnMut(Vec<i16>) + Send + 'static,
+{
+    let host = cpal::default_host();
+    let dev = input
+        .and_then(|n| {
+            host.input_devices()
+                .ok()?
+                .find(|d| d.name().map(|x| x == n).unwrap_or(false))
+        })
+        .or_else(|| host.default_input_device())?;
+    let cfg = dev.default_input_config().ok()?;
+    let s = build_input(&dev, &cfg, sink).ok()?;
+    s.play().ok()?;
+    Some(s)
+}
+
+pub const VOICE_RATE: u32 = RATE;
 
 /// An output stream fed by `fill(len) -> samples` (interleaved f32), for tones.rs.
 pub fn output_stream<F>(

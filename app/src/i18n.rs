@@ -138,6 +138,26 @@ pub fn tr_dyn(s: &str) -> String {
 
 /// Engine texts with names or numbers inside (`{}`), and their English.
 const TEMPLATES: &[(&str, &str)] = &[
+    ("{} 创建了群组", "{} created the group"),
+    (
+        "{} 把群名改为“{}”",
+        "{} renamed the group to \u{201c}{}\u{201d}",
+    ),
+    ("{} 更新了群公告", "{} updated the group notice"),
+    ("{} 邀请 {} 加入了群组", "{} invited {} to the group"),
+    ("{} 把 {} 移出了群组", "{} removed {} from the group"),
+    ("{} 退出了群组", "{} left the group"),
+    ("{} 成为群主", "{} is now the group owner"),
+    ("{} 成为管理员", "{} is now an administrator"),
+    ("{} 不再是管理员", "{} is no longer an administrator"),
+    ("{} 被解除禁言", "{} may speak again"),
+    ("{} 被禁言", "{} was muted"),
+    ("{} 开启了全员禁言", "{} muted everyone"),
+    ("{} 解除了全员禁言", "{} unmuted everyone"),
+    ("{} 修改了群设置", "{} changed the group settings"),
+    ("{} 修改了群昵称", "{} changed their group nickname"),
+    ("{} 撤回了一条消息", "{} recalled a message"),
+    ("{} 解散了群组", "{} dissolved the group"),
     ("已在 {} 接听", "Answered on {}"),
     ("已在 {} 拒接", "Declined on {}"),
     (

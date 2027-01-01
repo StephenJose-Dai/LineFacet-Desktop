@@ -343,6 +343,27 @@ pub fn parse_audio_offer(sdp: &str) -> Option<AudioOffer> {
     })
 }
 
+/// Whether the side that wrote `direction` sends media.
+pub fn sends(direction: &str) -> bool {
+    !matches!(direction, "recvonly" | "inactive")
+}
+
+/// Whether the side that wrote `direction` receives media.
+pub fn receives(direction: &str) -> bool {
+    !matches!(direction, "sendonly" | "inactive")
+}
+
+/// Our video direction in an answer: we send only when we want to and the peer receives; we receive
+/// whatever the peer sends. Each side decides about its own camera.
+pub fn video_answer_direction(peer: &str, we_send: bool) -> &'static str {
+    match (we_send && receives(peer), sends(peer)) {
+        (true, true) => "sendrecv",
+        (true, false) => "sendonly",
+        (false, true) => "recvonly",
+        (false, false) => "inactive",
+    }
+}
+
 /// The direction we answer with: the mirror of the peer's.
 pub fn answer_direction(offer: &str) -> &'static str {
     match offer {
@@ -395,7 +416,7 @@ pub fn build_answer(
     audio_port: u16,
     audio: &AudioOffer,
     audio_crypto: Option<&str>,
-    video: Option<(u16, Option<&str>)>,
+    video: Option<(u16, Option<&str>, bool)>,
     session_version: u32,
 ) -> String {
     let (_, secs) = sections(offer_sdp);
@@ -415,13 +436,13 @@ pub fn build_answer(
             continue;
         }
         match (&peer_video, video) {
-            (Some(v), Some((vp, crypto))) if sec.kind == "video" && v.index == i => {
+            (Some(v), Some((vp, crypto, we_send))) if sec.kind == "video" && v.index == i => {
                 s.push_str(&video_offer(
                     host,
                     vp,
                     crypto,
                     Some(vp + 1),
-                    answer_direction(&v.direction),
+                    video_answer_direction(&v.direction, we_send),
                 ));
             }
             _ => {
@@ -508,7 +529,15 @@ m=video 9078 RTP/SAVP 96\r\na=rtpmap:96 H264/90000\r\na=crypto:1 AES_CM_128_HMAC
         assert_eq!(ans.matches("m=").count(), 2);
         assert!(ans.contains("a=crypto:1 X inline:Y"));
         // video accepted
-        let ans = build_answer(offer, "10.0.0.5", 40000, &a, None, Some((40002, None)), 1);
+        let ans = build_answer(
+            offer,
+            "10.0.0.5",
+            40000,
+            &a,
+            None,
+            Some((40002, None, true)),
+            1,
+        );
         assert!(ans.contains("m=video 40002 RTP/AVP 96"));
     }
 

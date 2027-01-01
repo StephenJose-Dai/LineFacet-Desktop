@@ -77,11 +77,22 @@ pub struct FileInfo {
     pub height: u32,
     #[serde(default)]
     pub duration: Option<u32>,
+    /// a voice message (server doc 文件短信 §2): shown as voice, without the file name
+    #[serde(default)]
+    pub voice: bool,
+    /// when it was sent (unix seconds), in received file messages
+    #[serde(default)]
+    pub time: u64,
 }
 
 /// The SIP MESSAGE body to send a file: `{"id":"…"}`.
 pub fn file_message_body(id: &str) -> String {
     serde_json::json!({ "id": id }).to_string()
+}
+
+/// A voice message (server doc 文件短信 §2): `{"id":"…","voice":true}`; the receiver shows it as voice.
+pub fn voice_message_body(id: &str) -> String {
+    serde_json::json!({ "id": id, "voice": true }).to_string()
 }
 
 #[derive(Deserialize)]

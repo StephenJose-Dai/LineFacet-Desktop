@@ -40,6 +40,13 @@ pub enum Event {
         /// From + Call-ID, for de-duplication across deliveries
         id: String,
     },
+    /// A group message (JSON), see [`crate::call::Action::Group`].
+    Group {
+        from: String,
+        body: String,
+        sent: bool,
+        at: Option<u64>,
+    },
     /// Another device of this extension is (no longer) in a call.
     OtherDeviceCall {
         active: bool,
@@ -60,6 +67,12 @@ pub enum Event {
         id: String,
         code: u16,
     },
+    GroupAnswer {
+        id: String,
+        code: u16,
+        body: String,
+    },
+    GroupsCaps(Option<String>),
     /// Below the server's minimum version: show the update prompt; re-registering has stopped.
     UpgradeRequired(Upgrade),
     Conference(Info),
@@ -68,6 +81,10 @@ pub enum Event {
     Held(bool),
     ReinviteRefused(u16),
     KeyframeRequest,
+    /// The peer asks for video; answer with `answer_video`.
+    VideoRequest,
+    VideoAskEnded,
+    VideoWaiting,
     /// Too many devices signed in to this extension (server text). Re-registering has stopped.
     DeviceLimit(String),
     BlockedCall {
@@ -176,6 +193,17 @@ impl<S: PacketSink> Driver<S> {
                     Event::OtherDeviceCall { active, device }
                 }
                 Action::Elsewhere { answered, device } => Event::Elsewhere { answered, device },
+                Action::Group {
+                    from,
+                    body,
+                    sent,
+                    at,
+                } => Event::Group {
+                    from,
+                    body,
+                    sent,
+                    at,
+                },
                 Action::Failed { code, rang } => Event::Failed { code, rang },
                 Action::SettingsChanged(v) => Event::SettingsChanged(v),
                 Action::BlockedCall { from, why } => Event::BlockedCall { from, why },
@@ -194,12 +222,17 @@ impl<S: PacketSink> Driver<S> {
                     message,
                 },
                 Action::MessageResult { id, code } => Event::MessageResult { id, code },
+                Action::GroupAnswer { id, code, body } => Event::GroupAnswer { id, code, body },
+                Action::GroupsCaps(c) => Event::GroupsCaps(c),
                 Action::Conference(i) => Event::Conference(i),
                 Action::ConferenceRoster(b) => Event::ConferenceRoster(b),
                 Action::ConferenceRefused(t) => Event::ConferenceRefused(t),
                 Action::Held(h) => Event::Held(h),
                 Action::ReinviteRefused(c) => Event::ReinviteRefused(c),
                 Action::KeyframeRequest => Event::KeyframeRequest,
+                Action::VideoRequest => Event::VideoRequest,
+                Action::VideoAskEnded => Event::VideoAskEnded,
+                Action::VideoWaiting => Event::VideoWaiting,
             };
             self.events.push(ev);
         }
@@ -242,6 +275,17 @@ impl<S: PacketSink> Driver<S> {
 
     pub fn set_invite_headers(&mut self, headers: Vec<(String, String)>) {
         self.engine.set_invite_headers(headers);
+    }
+
+    /// The user's answer to the peer's video request.
+    pub fn answer_video(&mut self, accept: bool) {
+        let acts = self.engine.answer_video(accept);
+        self.run(acts);
+    }
+
+    pub fn cancel_video(&mut self) {
+        let acts = self.engine.cancel_video();
+        self.run(acts);
     }
 
     pub fn set_accept_video_port(&mut self, port: Option<u16>) {
@@ -291,8 +335,15 @@ impl<S: PacketSink> Driver<S> {
         id
     }
 
-    pub fn send_file(&mut self, target: &str, id: &str) -> String {
-        let (mid, a) = self.engine.send_file(target, id);
+    /// A group action to sip:groups@server; the answer comes back in [`Event::GroupAnswer`] with this id.
+    pub fn group_request(&mut self, body: &str) -> String {
+        let (id, a) = self.engine.group_request(body);
+        self.run(a);
+        id
+    }
+
+    pub fn send_file(&mut self, target: &str, id: &str, voice: bool) -> String {
+        let (mid, a) = self.engine.send_file(target, id, voice);
         self.run(a);
         mid
     }
@@ -469,7 +520,8 @@ mod tests {
             .any(|e| matches!(e, Event::Connected { video: Some(_), .. })));
         d.drop_video();
         let re = last(&d);
-        assert!(String::from_utf8_lossy(&re.body).contains("m=video 0"));
+        // the other side still shows its picture: we close only our camera (recvonly)
+        assert!(String::from_utf8_lossy(&re.body).contains("a=recvonly"));
         // a refused re-INVITE keeps the call
         let ev = d.on_packet(&answer_to(&re, "488 Not Acceptable Here", "", ""));
         assert_eq!(ev, vec![Event::ReinviteRefused(488)]);
@@ -485,12 +537,134 @@ mod tests {
         let reinv = format!("INVITE sip:1001@192.168.1.20:5080 SIP/2.0\r\nVia: SIP/2.0/UDP s;branch=z9hG4bKr\r\nFrom: <sip:1202@NexusLink>;tag=srv\r\nTo: {}\r\nCall-ID: {call_id}\r\nCSeq: 9 INVITE\r\n{SDP_CT}\r\n{SDP}m=video 6000 RTP/AVP 96\r\nc=IN IP4 1.2.3.4\r\na=rtpmap:96 H264/90000\r\na=sendrecv\r\n", inv.header("From").unwrap());
         let ev = d.on_packet(reinv.as_bytes());
         assert!(!ev.iter().any(|e| matches!(e, Event::Incoming { .. })));
-        assert!(ev
+        // the user is asked first; the re-INVITE gets 180 Ringing (also for its retransmission)
+        assert!(ev.contains(&Event::VideoRequest));
+        assert_eq!(last(&d).status(), Some(180));
+        d.on_packet(reinv.as_bytes());
+        assert_eq!(last(&d).status(), Some(180));
+        d.answer_video(true);
+        assert!(d
+            .take_events()
             .iter()
             .any(|e| matches!(e, Event::Connected { video: Some(_), .. })));
         let ok = last(&d);
         assert_eq!(ok.status(), Some(200));
         assert!(String::from_utf8_lossy(&ok.body).contains("m=video 40002"));
+    }
+
+    #[test]
+    fn declined_video_request_keeps_voice() {
+        let mut d = registered(false);
+        d.set_accept_video_port(Some(40002));
+        let inv = connected_call(&mut d, "1202");
+        let call_id = inv.header("Call-ID").unwrap();
+        let reinv = format!("INVITE sip:1001@192.168.1.20:5080 SIP/2.0\r\nVia: SIP/2.0/UDP s;branch=z9hG4bKr\r\nFrom: <sip:1202@NexusLink>;tag=srv\r\nTo: {}\r\nCall-ID: {call_id}\r\nCSeq: 9 INVITE\r\n{SDP_CT}\r\n{SDP}m=video 6000 RTP/AVP 96\r\nc=IN IP4 1.2.3.4\r\na=rtpmap:96 H264/90000\r\na=sendrecv\r\n", inv.header("From").unwrap());
+        d.on_packet(reinv.as_bytes());
+        d.answer_video(false);
+        let ok = last(&d);
+        assert_eq!(ok.status(), Some(200));
+        // declined: our camera stays closed, but the asking side's picture still reaches us
+        let body = String::from_utf8_lossy(&ok.body).to_string();
+        assert!(body.contains("m=video 40002") && body.contains("a=recvonly"));
+        let ev = d.take_events();
+        assert!(ev
+            .iter()
+            .any(|e| matches!(e, Event::Connected { video: Some(v), .. } if !v.send && v.recv)));
+        // the peer closes its video later (recvonly): nobody sends, the video section goes
+        let close = reinv
+            .replace("CSeq: 9 INVITE", "CSeq: 10 INVITE")
+            .replace("a=sendrecv\r\n", "a=recvonly\r\n");
+        let _ = d.on_packet(close.as_bytes());
+        assert!(String::from_utf8_lossy(&last(&d).body).contains("m=video 0 "));
+    }
+
+    #[test]
+    fn each_side_decides_about_its_own_camera() {
+        // we ask for video, the other side declines (answers recvonly): it sees us, we do not see it
+        let mut d = registered(false);
+        connected_call(&mut d, "1202");
+        d.add_video(40002);
+        let re = last(&d);
+        let ans =
+            format!("{SDP}m=video 6000 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=recvonly\r\n");
+        let ev = d.on_packet(&answer_to(&re, "200 OK", SDP_CT, &ans));
+        assert!(ev
+            .iter()
+            .any(|e| matches!(e, Event::Connected { video: Some(v), .. } if v.send && !v.recv)));
+
+        // accepted, then the other side closes its video: we keep sending, we no longer see it
+        let mut d = registered(false);
+        d.set_accept_video_port(Some(40002));
+        let inv = connected_call(&mut d, "1202");
+        let call_id = inv.header("Call-ID").unwrap();
+        let from = inv.header("From").unwrap();
+        let reinv = format!("INVITE sip:1001@192.168.1.20:5080 SIP/2.0\r\nVia: SIP/2.0/UDP s;branch=z9hG4bKr\r\nFrom: <sip:1202@NexusLink>;tag=srv\r\nTo: {from}\r\nCall-ID: {call_id}\r\nCSeq: 9 INVITE\r\n{SDP_CT}\r\n{SDP}m=video 6000 RTP/AVP 96\r\nc=IN IP4 1.2.3.4\r\na=rtpmap:96 H264/90000\r\na=sendrecv\r\n");
+        d.on_packet(reinv.as_bytes());
+        d.answer_video(true);
+        let _ = d.take_events();
+        let close = reinv
+            .replace("CSeq: 9 INVITE", "CSeq: 10 INVITE")
+            .replace("a=sendrecv\r\n", "a=recvonly\r\n");
+        let ev = d.on_packet(close.as_bytes());
+        assert!(!ev.contains(&Event::VideoRequest));
+        assert!(String::from_utf8_lossy(&last(&d).body).contains("a=sendonly"));
+        assert!(ev
+            .iter()
+            .any(|e| matches!(e, Event::Connected { video: Some(v), .. } if v.send && !v.recv)));
+        // it opens its video again: no question (our camera is on), both see each other
+        let open = reinv.replace("CSeq: 9 INVITE", "CSeq: 11 INVITE");
+        let ev = d.on_packet(open.as_bytes());
+        assert!(!ev.contains(&Event::VideoRequest));
+        assert!(ev
+            .iter()
+            .any(|e| matches!(e, Event::Connected { video: Some(v), .. } if v.send && v.recv)));
+        // we close ours while it still shows its picture: recvonly, we keep seeing it
+        d.drop_video();
+        let re = last(&d);
+        let body = String::from_utf8_lossy(&re.body).to_string();
+        assert!(
+            body.contains("m=video 40002") && body.contains("a=recvonly"),
+            "{}",
+            re.start_line.clone() + &body
+        );
+        let ans =
+            format!("{SDP}m=video 6000 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=sendonly\r\n");
+        let ev = d.on_packet(&answer_to(&re, "200 OK", SDP_CT, &ans));
+        assert!(ev
+            .iter()
+            .any(|e| matches!(e, Event::Connected { video: Some(v), .. } if !v.send && v.recv)));
+    }
+
+    #[test]
+    fn peer_withdraws_video_request() {
+        let mut d = registered(false);
+        d.set_accept_video_port(Some(40002));
+        let inv = connected_call(&mut d, "1202");
+        let call_id = inv.header("Call-ID").unwrap();
+        let from = inv.header("From").unwrap();
+        let reinv = format!("INVITE sip:1001@192.168.1.20:5080 SIP/2.0\r\nVia: SIP/2.0/UDP s;branch=z9hG4bKr\r\nFrom: <sip:1202@NexusLink>;tag=srv\r\nTo: {from}\r\nCall-ID: {call_id}\r\nCSeq: 9 INVITE\r\n{SDP_CT}\r\n{SDP}m=video 6000 RTP/AVP 96\r\nc=IN IP4 1.2.3.4\r\na=rtpmap:96 H264/90000\r\na=sendrecv\r\n");
+        d.on_packet(reinv.as_bytes());
+        let cancel = format!("CANCEL sip:1001@192.168.1.20:5080 SIP/2.0\r\nVia: SIP/2.0/UDP s;branch=z9hG4bKr\r\nFrom: <sip:1202@NexusLink>;tag=srv\r\nTo: {from}\r\nCall-ID: {call_id}\r\nCSeq: 9 CANCEL\r\nContent-Length: 0\r\n\r\n");
+        let ev = d.on_packet(cancel.as_bytes());
+        assert!(ev.contains(&Event::VideoAskEnded));
+        assert_eq!(last(&d).status(), Some(487));
+        assert!(d.busy());
+    }
+
+    #[test]
+    fn our_video_request_waits_and_can_be_withdrawn() {
+        let mut d = registered(false);
+        connected_call(&mut d, "1202");
+        d.add_video(40002);
+        let re = last(&d);
+        let ev = d.on_packet(&answer_to(&re, "180 Ringing", "", ""));
+        assert_eq!(ev, vec![Event::VideoWaiting]);
+        d.cancel_video();
+        let c = last(&d);
+        assert_eq!(c.method(), Some("CANCEL"));
+        let ev = d.on_packet(&answer_to(&re, "487 Request Terminated", "", ""));
+        assert_eq!(ev, vec![Event::ReinviteRefused(487)]);
+        assert!(d.busy());
     }
 
     #[test]

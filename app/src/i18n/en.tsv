@@ -10,6 +10,71 @@
 跟随系统	Follow system
 简体中文	简体中文
 繁體中文	繁體中文
+群	Grp
+图片	Images
+无法识别这张图片	Can't read this picture
+无法保存头像	Couldn't save the picture
+完成	Done
+管理	Select
+选择多条后一起删除	Choose several and delete them together
+取消全选	Select none
+全选	Select all
+已选 	 
+ 项	 selected
+删除所选	Delete selected
+只删除这台电脑上的内容，服务端不受影响。删除后无法恢复。	Only deletes what is on this computer, not on the server. This can't be undone.
+LineFacet 在后台保持在线，来电和短信照常提醒	LineFacet stays online in the background; calls and messages still alert you
+合并联系人	Merge contacts
+”已存在，您是否想要合并？	" already exists. Merge them?
+合并	Merge
+不合并，单独保存	Save separately
+通话中	In call
+呼叫中	Calling
+点击返回通话界面	Click to go back to the call
+‹ 收起	‹ Hide
+收起通话界面，通话继续	Hide the call screen; the call goes on
+后台运行	Background
+关闭窗口后保持在线（最小化，来电和短信照常提醒）	Stay online when the window is closed (minimised; calls and messages still alert you)
+开机自动启动（启动后最小化）	Start with the computer (minimised)
+无法更改开机启动设置	Couldn't change the start-up setting
+通话背景	Call background
+必应每日图片	Bing picture of the day
+不使用图片	No picture
+来电和通话时显示必应每日图片，每次更换。每张约 0.5 MB。	Shows Bing's picture of the day behind calls, a new one each time. About 0.5 MB each.
+存储空间	Storage
+录音	Record
+通话和短信记录	Call and message records
+缓存	Cache
+日志	Log
+清理缓存和日志	Clear cache and log
+已清理	Cleared
+清空	Clear
+导出	Export
+已导出到 	Exported to 
+导出失败：	Export failed: 
+选择联系人	Choose contacts
+还没有联系人	No contacts yet
+一次最多发给 	At most 
+ 人	 people at a time
+作者平台	Author's sites
+项目主页	Project page
+个人博客	Blog
+网址导航	Link directory
+扫码关注	Follow
+微信公众号	WeChat
+抖音	Douyin
+小红书	Xiaohongshu
+本软件由戴戴的Linux强力驱动\n版权和最终解释权归戴戴的Linux所有	Powered by 戴戴的Linux\nCopyright and final interpretation belong to 戴戴的Linux
+正在读取…	Reading…
+已用 	Used 
+共 	of 
+品牌	Maker
+型号	Model
+处理器	Processor
+系统	System
+设备编号	Device ID
+运行内存 RAM	Memory (RAM)
+存储空间 ROM	Disk
 设置同步冲突，稍后重试	Settings sync conflict, will retry
 登录成功，欢迎使用	Signed in — welcome
 右上角显示“已注册”就可以打电话、收发短信了。断网或切换网络后会自动重新连接，不用再登录。	When the top right shows “Registered” you can make calls and send messages. After a network drop or change LineFacet reconnects by itself.
@@ -35,9 +100,17 @@
 其他设备	another device
 此分机正在 	This extension is in a call on 
  上通话，本机暂时不能拨打	; you can't dial from here for now
+对方请求打开视频	The other side asks to turn on video
+接受后会打开摄像头，通话继续；不选择视为拒绝	Accepting turns on your camera; the call goes on. No answer counts as declined
+拒绝	Declined
+接受	Accept
  上通话，本机只能拨打紧急号码，短信照常使用	; only emergency numbers can be dialled here, messages still work
 短信未送达 	Message not delivered 
+已取消视频请求	Video request withdrawn
+对方未同意打开视频，继续语音通话	The other side did not turn on video; the voice call goes on
 对方没有接受这次更改	The other side did not accept the change
+视频请求已结束，继续语音通话	The video request has ended; the voice call goes on
+等待对方同意打开视频…	Waiting for the other side to accept video…
 已拦截来电 	Blocked call 
 已拦截短信 	Blocked message 
 定位已关闭，已下线	Location is off — signed out
@@ -64,6 +137,10 @@ LineFacet 使用条款与隐私说明	LineFacet terms of use and privacy notice
 重新检测	Check again
 跟随设置	Use the general setting
 无声	Silent
+我添加的 · 右键删除	Added by me · right-click to delete
+删除导入的铃声	Delete this sound
+从文件添加…	Add from file…
+音频	Audio
 账号	Account
 分机	Extension
 退出登录	Sign out
@@ -73,6 +150,8 @@ LineFacet 使用条款与隐私说明	LineFacet terms of use and privacy notice
 等待音	Waiting tone
 试听	Preview
 拨号键音 · 钢琴	Key tones · piano
+短信	Messages
+回车键发送消息（关闭时回车换行，Ctrl+Enter 发送）	Enter sends the message (when off, Enter makes a new line and Ctrl+Enter sends)
 通话	Calls
 自动录制每次通话	Auto-record every call
 音视频使用 SRTP 加密（重新登录后生效）	Encrypt audio/video with SRTP (after signing in again)
@@ -103,10 +182,8 @@ LineFacet 使用条款与隐私说明	LineFacet terms of use and privacy notice
 例如 贷款	e.g. loan
 关键词不拦截联系人发来的短信。	Keywords never block messages from contacts.
 拦截记录	Blocked log
-清空	Clear
 还没有拦截记录	Nothing blocked yet
 来电	Incoming call
-短信	Messages
 昨天	Yesterday
 已加入黑名单 	Blacklisted 
 语音留言设置	Voicemail settings
@@ -140,10 +217,18 @@ LineFacet 使用条款与隐私说明	LineFacet terms of use and privacy notice
 加载更多	Load more
 继续	Resume
 暂停	Pause
+-我方	-me
+-对方	-other
 录音保存在：	Recordings are saved in: 
 打开录音文件夹	Open recordings folder
-录音以“年月日时分秒-主叫-被叫”命名，双方声音合成一个文件。录音前请告知对方并遵守当地法律。	Recordings are named “date time-caller-callee” with both sides in one file. Tell the other side before recording and follow local law.
+录音格式	Recording format
+MP3 · 通用，约 0.24 MB/分钟	MP3 · common, about 0.24 MB/min
+WAV · 无损，约 1 MB/分钟	WAV · lossless, about 1 MB/min
+录音以“年月日时分秒-主叫-被叫”命名，双方声音合成一个文件，另存双方各自的声音。录音前请告知对方并遵守当地法律。	Recordings are named "date time-caller-callee": both voices in one file, plus each side on its own. Tell the other side before recording and follow local law.
 还没有录音	No recordings yet
+只听对方声音	Only the other side
+只听我方声音	Only my voice
+录音播放失败	Couldn't play the recording
 在线更新	Online update
 检查更新	Check for updates
 启动后会自动检查新版本。	New versions are checked at start.
@@ -188,9 +273,13 @@ SIP 端口	SIP port
 视频	Video
 呼叫	Call
 删除一位，右键清空	Delete one digit; right-click to clear
-右键 0 输入 +，回车直接呼叫	Right-click 0 for +, Enter to call
+长按或右键 0 输入 +，回车直接呼叫	Hold or right-click 0 for +, Enter calls
 国际	Intl
 拨打国外号码：选择国家和地区	Call abroad: choose a country or region
+＋ 新建联系人	＋ New contact
+添加到联系人	Add to contact
+已保存	Saved
+发送短信	Send message
 匹配的联系人	Matching contacts
 只能邀请本服务器的分机，外线号码不能参加。	Only this server's extensions can join; outside numbers can't.
 分机号，用逗号隔开	Extensions, separated by commas
@@ -213,26 +302,44 @@ SIP 端口	SIP port
 删除这条记录	Delete this entry
 加入黑名单	Blacklist
 ＋ 新短信	＋ New message
+新建群组	New group
+只限本服务器的分机	Extensions of this server only
 还没有短信	No messages yet
 搜索号码、姓名或内容	Search number, name or text
+[有人@我] 	[Mentioned] 
 删除这个会话	Delete this conversation
 新短信	New message
 发给	To
-号码或分机	Number or extension
+号码或分机，多个用逗号分开	Numbers or extensions, separated by commas
+从联系人中选择	Choose from contacts
 选择一个会话，或点“＋ 新短信”	Pick a conversation, or click “＋ New message”
+人	people
+ · 免打扰	 · muted
+群设置	Group
+发起群聊	Start a group chat
+和对方一起建一个群组	Create a group with this person
+公告：	Notice: 
 这是服务端发来的未接来电通知，不能回复。	Missed-call notices from the server cannot be answered.
+回复 	Reply to 
+取消回复	Cancel reply
 表情	Emoji
 发送图片、录音、视频等文件	Send images, recordings, videos and other files
+🎙 语音	🎙 Voice
+录一段语音消息（最长 60 秒）	Record a voice message (up to 60 s)
 收藏的表情（右键移除）	Saved stickers (right-click to remove)
-[表情]	[Sticker]
-对方为外线或服务号码，仅支持文字短信。	The other party is an outside or service number; text only.
+对方为外线或服务号码，只能发文字短信（没有表情、附件和语音）。	This is an outside or service number: text only (no emoji, attachments or voice messages).
+本机不是 SIP 分机，只能发文字短信。	This account is not a SIP extension: text only.
 按 	billed as 
  条计费	 messages
+输入短信，回车发送，Shift+Enter 换行	Type a message; Enter sends, Shift+Enter new line
 输入短信，Ctrl+Enter 发送	Type a message, Ctrl+Enter to send
 发送	Send
-下载	Download
-收藏为表情	Save as sticker
+你	You
+ 撤回了一条消息	 recalled a message
+复制内容	Copy
 发送中…	Sending…
+未送达	Not delivered
+点击重新发送	click to send again
 未送达 · 点击重新发送	Not delivered · click to resend
 ＋ 新建	＋ New
 还没有联系人，请新建	No contacts yet—add one
@@ -246,6 +353,9 @@ SIP 端口	SIP port
 编辑	Edit
 编辑联系人	Edit contact
 新建联系人	New contact
+设置头像	Set picture
+更换头像	Change picture
+移除头像	Remove picture
 姓名	Name
 号码	Numbers
 手机号码或分机	Mobile number or extension
@@ -260,7 +370,6 @@ SIP 端口	SIP port
 打开数据文件夹	Open data folder
 没有找到中文字体，中文可能显示为方块。请安装 Noto Sans CJK 或文泉驿字体。	No Chinese font found, so Chinese may show as boxes. Install Noto Sans CJK or WenQuanYi.
 本机信息	This computer
-设备编号：	Device ID: 
 再看一遍引导	Show the guide again
 运行日志	Log
 复制	Copy
@@ -274,6 +383,8 @@ SIP 端口	SIP port
 正在呼叫…	Calling…
 已保持	On hold
 录音中	Recording
+正在等待对方画面…	Waiting for the other side's picture…
+对方没有打开视频	The other side has not turned on video
 邀请	Invite
 转为会议	Make it a conference
 会先结束当前通话，约 1 秒后重新呼叫对方和新成员进入会议。	The current call ends first; about a second later the other party and the new people are called into the conference.
@@ -282,16 +393,14 @@ SIP 端口	SIP port
 接听	Answer
 取消静音	Unmute
 静音	Mute
-开启摄像头	Camera on
-关闭摄像头	Camera off
-切回语音	Back to voice
+取消请求	Cancel request
+关闭视频	Turn off video
 加人	Add people
 结束会议	End conference
 键盘	Keypad
 取消保持	Resume
 保持	Hold
 停止录音	Stop recording
-录音	Record
 挂断	Hang up
 会议成员	Members
 我	me
@@ -424,15 +533,213 @@ SIP 端口	SIP port
 设置环境变量后再运行：\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\n命令：dial <分机> | video <分机> | conf <分机,分机> | sms <分机> <内容> | answer | vanswer | hangup | quit	Set the environment variables, then run:\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\nCommands: dial <ext> | video <ext> | conf <ext,ext> | sms <ext> <text> | answer | vanswer | hangup | quit
 已发送注册请求。输入命令（dial/video/conf/sms/answer/vanswer/hangup/quit）：	Registration request sent. Enter a command (dial/video/conf/sms/answer/vanswer/hangup/quit):
 未知命令	Unknown command
+群聊	Group
+全员禁言中，只有群主和管理员可以发言	Everyone is muted; only the owner and administrators can write
+你已被禁言	You are muted
+你已被禁言，解除时间：	You are muted until 
+服务器没有应答，请稍后再试	The server did not answer; please try again later
+群组操作失败：SIP 	Group action failed: SIP 
+只有分机能加入群组	Only extensions can join groups
+这些号码不是分机，不能加入群组：	These numbers are not extensions and cannot join groups: 
+你已不在这个群组中	You are no longer in this group
+只有群主和管理员可以这样做	Only the owner and administrators can do this
+只有群主可以这样做	Only the group owner can do this
+已超过可以撤回的时间	It is too late to recall this message
+没有这个群组	No such group
+文件不存在	The file does not exist
+消息不存在	The message does not exist
+群组已解散，只能查看	The group was dissolved; it can only be viewed
+消息太长	The message is too long
+群组人数已满	The group is full
+服务端没有开启群组功能	The server has no group messaging
+群主	the owner
+ 创建了群组	 created the group
+ 把群名改为“	 renamed the group to “
+ 更新了群公告	 updated the group notice
+ 邀请 	 invited 
+ 加入了群组	 to the group
+ 把 	 removed 
+ 移出了群组	 from the group
+ 退出了群组	 left the group
+ 成为群主	 is now the group owner
+ 成为管理员	 is now an administrator
+ 不再是管理员	 is no longer an administrator
+ 被禁言	 was muted
+ 被解除禁言	 may speak again
+ 开启了全员禁言	 muted everyone
+ 解除了全员禁言	 unmuted everyone
+ 修改了群设置	 changed the group settings
+ 修改了群昵称	 changed their group nickname
+ 解散了群组	 dissolved the group
+[语音]	[Voice]
+[图片]	[Picture]
+[视频]	[Video]
+[音频]	[Audio]
+当前账户暂不支持文件短信	This account can't send files
+下载失败：	Download failed: 
+无法播放这条语音	Couldn't play this voice message
+已下载到 	Downloaded to 
+保存失败：	Save failed: 
+已保存到 	Saved to 
+点一下播放，右键或长按有更多操作	Click to play; right-click or hold for more
+点一下查看，右键或长按有更多操作	Click to view; right-click or hold for more
+文件	File
+下载	Download
+另存为…	Save as…
+收藏为表情	Save as sticker
+打开	Open
+转发给分机…	Forward to an extension…
+滚轮缩放 · 拖动移动 · 双击放大 · 点一下或按 Esc 关闭	Scroll to zoom · drag to move · double-click to enlarge · click or Esc to close
+通话中不能录制语音	Can't record voice during a call
+麦克风无法使用	The microphone can't be used
+说话时间太短	Too short
+正在录音	Recording
+已完成	Done
+群组同步失败：	Group sync failed: 
+群组消息补取失败：	Fetching missed group messages failed: 
+[已撤回]	[Recalled]
+群消息最多 	Group messages can have at most 
+ 字	 characters
+回复	Reply
+撤回	Recall
+查看已读	Who has read it
+转发给分机	Forward to an extension
+已转发	Forwarded
+外线号码不能加入群聊：	Outside numbers can't join a group: 
+请至少选择一位群成员	Choose at least one member
+消息已读情况	Read by
+群名（可不填）	Group name (optional)
+成员分机号，用逗号分开	Member extensions, separated by commas
+从联系人选择：	From contacts:
+群组只限本服务器的分机，外线号码不能加入。	Groups are for this server's extensions only; outside numbers cannot join.
+创建	Create
+群成员	Members
+  · 群主	  · owner
+  · 管理员	  · administrator
+  · 禁言	  · muted
+  · 我	  · me
+点一下查看可做的操作	Click to see what you can do
+群公告	Group notice
+还没有群公告	No notice yet
+添加成员	Add members
+修改群名	Rename
+编辑群公告	Edit notice
+我在本群的昵称	My nickname in this group
+关闭消息免打扰	Unmute
+消息免打扰	Mute
+解除全员禁言	Unmute everyone
+全员禁言	Mute everyone
+退出群聊	Leave group
+解散群组	Dissolve the group
+删除这个群聊	Delete this group
+只有群主和管理员可以邀请成员	Only the owner and administrators can invite members
+新成员可以看到加入前的消息	New members can see earlier messages
+取消管理员	Remove administrator
+设为管理员	Make administrator
+解除禁言	Unmute
+禁言 10 分钟	Mute for 10 minutes
+禁言 1 小时	Mute for 1 hour
+禁言 1 天	Mute for 1 day
+一直禁言	Mute until lifted
+移出群组	Remove from the group
+转让群主给 TA	Make them the owner
+返回	Back
+分机号，用逗号分开	Extensions, separated by commas
+群名	Group name
+群公告（留空为清除）	Group notice (empty to clear)
+发布	Publish
+已读	Read
+未读	Not read
+只有管理员可以新建群组	Only administrators can create groups
+选择要提醒的人	Who to mention
+所有人	everyone
+上传失败：	Upload failed: 
+正在上传	Uploading
+本机已没有这个附件，请重新选择	This attachment is no longer on this device; please choose it again
+群组消息和成员变动都会保存在服务器上（服务端存档）。	All group messages and member changes are kept on the server (server archive).
 输出音频错误：	Audio output error: 
 输入音频错误：	Audio input error: 
+工商银行	工商银行
+工	工
+建设银行	建设银行
+建	建
+农业银行	农业银行
+农	农
+中国银行	中国银行
+中	中
+交通银行	交通银行
+交	交
+邮储银行	邮储银行
+邮	邮
+招商银行	招商银行
+招	招
+中信银行	中信银行
+信	信
+光大银行	光大银行
+光	光
+民生银行	民生银行
+民	民
+浦发银行	浦发银行
+浦	浦
+兴业银行	兴业银行
+兴	兴
+华夏银行	华夏银行
+华	华
+广发银行	广发银行
+广	广
+中国平安	中国平安
+平	平
+北京银行	北京银行
+京	京
+上海银行	上海银行
+沪	沪
+宁波银行	宁波银行
+甬	甬
+渤海银行	渤海银行
+渤	渤
+中国银联	中国银联
+联	联
+中国移动	中国移动
+移	移
+中国联通	中国联通
+中国电信	中国电信
+电	电
+支付宝	支付宝
+支	支
+京东	京东
+顺丰速运	顺丰速运
+顺	顺
+中通快递	中通快递
+圆通速递	圆通速递
+圆	圆
+申通快递	申通快递
+申	申
+韵达快递	韵达快递
+韵	韵
+京东快递	京东快递
+邮政 EMS	邮政 EMS
+铁路 12306	铁路 12306
+铁	铁
+中国国航	中国国航
+航	航
+东方航空	东方航空
+东	东
+南方航空	南方航空
+南	南
+中国人寿	中国人寿
+寿	寿
+中国人保	中国人保
+保	保
+太平洋保险	太平洋保险
+太	太
+国家电网	国家电网
+交管 12123	交管 12123
 正在呼叫	Calling
 响铃中	Ringing
 已加入	Joined
 已离开	Left
 被移出	Removed
 忙线	Busy
-拒绝	Declined
 无人接听	No answer
 不在线	Offline
 无法加入	Couldn't join
@@ -448,21 +755,14 @@ SIP 端口应为 1–65535 的数字	The SIP port must be a number from 1 to 655
 外线通话不能转为会议	Calls with outside numbers can't become a conference
 已转为会议	Turned into a conference
 读取文件失败：	Couldn't read file: 
-已发送文件 	Sent file 
- 给 	 to 
-上传失败：	Upload failed: 
-已下载到 	Downloaded to 
-保存失败：	Save failed: 
-下载失败：	Download failed: 
 已收藏表情 	Saved sticker 
 收藏下载失败：	Couldn't download for favorite: 
 该表情已失效	This sticker is no longer available
-表情发送失败：	Couldn't send sticker: 
-已发送表情给 	Sent sticker to 
 注册成功	Registered successfully
 文件短信已开启	File messaging enabled
 服务端未开启文件短信	The server hasn't enabled file messaging
 对方振铃	Ringing
+对方没有打开视频：对方能看到你，你看不到对方	The other side did not turn on video: it can see you, you cannot see it
 已接通 · 音频 	Connected · audio 
 (加密)	(encrypted)
  · 视频 	 · video 

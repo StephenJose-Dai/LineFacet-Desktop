@@ -22,7 +22,13 @@ use crate::sip::{branch, token, Challenge, Message};
 
 const T1: u64 = 500;
 const T2: u64 = 4_000;
+/// Group messages (server doc 群组短信; docs/群组短信-客户端实现.md).
+pub const GROUP_CONTENT_TYPE: &str = "application/vnd.linefacet.group+json";
 const TIMEOUT: u64 = 32_000; // 64·T1
+/// How long the user has to answer the peer's video request (server doc: no choice in 45 s = declined).
+const VIDEO_ASK: u64 = 45_000;
+/// How long we wait for the other side after its 180 to our video request (doc: at least 45 s).
+const VIDEO_WAIT: u64 = 60_000;
 const RING_LIMIT: u64 = 180_000; // an INVITE that only rang this long is given up
 const MAX_TX: usize = 64;
 const MAX_SEEN: usize = 64;
@@ -64,8 +70,11 @@ pub struct Stream {
     pub pt: u8,
     /// telephone-event payload (audio only).
     pub dtmf_pt: Option<u8>,
-    /// False while the call is on hold (either side): keep receiving, send nothing.
+    /// False while the call is on hold (either side): keep receiving, send nothing. For video: false while
+    /// our camera is off (we did not open it, closed it, or declined the other side's request).
     pub send: bool,
+    /// Video: the other side sends its picture (it opened its camera). Always true for audio.
+    pub recv: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -102,6 +111,14 @@ pub enum Action {
     /// The server signed this device out or refused it (403 `X-LineFacet-Devices`, or a session MESSAGE):
     /// stop renewing, show the text, sign in again only when the user asks.
     DeviceLimit(String),
+    /// A group message from sip:group-<id>@server (docs/群组短信-客户端实现.md), already answered 200. `sent`: a copy of one we sent from
+    /// another of our devices. `at`: X-LineFacet-Time.
+    Group {
+        from: String,
+        body: String,
+        sent: bool,
+        at: Option<u64>,
+    },
     /// Another device of this extension is in a call (`device` "" = unknown) or no longer is. While active,
     /// calls are dialled only to emergency numbers; messages keep working.
     OtherDeviceCall {
@@ -140,6 +157,15 @@ pub enum Action {
         id: String,
         code: u16,
     },
+    /// Answer to a group action sent to `sip:groups@server` (server doc 群组短信): status and JSON body.
+    /// 408 with an empty body = no answer.
+    GroupAnswer {
+        id: String,
+        code: u16,
+        body: String,
+    },
+    /// `X-LineFacet-Groups` from the REGISTER 200 (`v=1;text=5000;recall=2;create=all`); None = no groups.
+    GroupsCaps(Option<String>),
     UpgradeRequired(Upgrade),
     RegisterAgain,
     Conference(Info),
@@ -151,6 +177,12 @@ pub enum Action {
     ReinviteRefused(u16),
     /// The peer or server asked for a new video keyframe (SIP INFO picture_fast_update).
     KeyframeRequest,
+    /// The peer asks to turn the call into a video call; answer with `answer_video` (declined after 25 s).
+    VideoRequest,
+    /// The peer's video request is over without an answer from us: withdrawn (CANCEL → 487) or 45 s passed.
+    VideoAskEnded,
+    /// Our video request reached the other side (180): "等待对方同意".
+    VideoWaiting,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -159,6 +191,7 @@ enum Purpose {
     Invite,
     ReInvite(Change),
     Message(String),
+    GroupOp(String),
     Control,
     Other,
 }
@@ -202,6 +235,11 @@ struct Dialog {
     audio: Option<Stream>,
     sdp_version: u32,
     rang: bool,
+    /// We send our camera's picture. Each side decides only about its own camera: the other side's
+    /// picture reaches us only when it agreed (accepted our request or opened its video itself).
+    video_send: bool,
+    /// The other side sends its picture (from its last SDP).
+    remote_video_send: bool,
 }
 
 struct Pending {
@@ -243,6 +281,8 @@ pub struct Engine {
     video_key: Option<[u8; 30]>,
     file_service: Option<FileService>,
     accept_video_port: Option<u16>,
+    /// A peer's add-video re-INVITE waiting for the user's answer, with its 180 Ringing and deadline.
+    video_ask: Option<(Message, Vec<u8>, u64)>,
     device_info: String,
     invite_headers: Vec<(String, String)>,
     register_headers: Vec<(String, String)>,
@@ -272,6 +312,7 @@ impl Engine {
             video_key: None,
             file_service: None,
             accept_video_port: None,
+            video_ask: None,
             device_info: String::new(),
             invite_headers: Vec::new(),
             register_headers: Vec::new(),
@@ -413,6 +454,17 @@ impl Engine {
 
     /// Our offer. A new call is encrypted when the account says so; a re-offer keeps the call's mode and keys.
     fn new_offer(&mut self, video: Option<u16>, keep_video_line: bool, direction: &str) -> Vec<u8> {
+        self.new_offer_dirs(video, keep_video_line, direction, direction)
+    }
+
+    /// Our offer with its own direction for the video section (`recvonly` while our camera is off).
+    fn new_offer_dirs(
+        &mut self,
+        video: Option<u16>,
+        keep_video_line: bool,
+        direction: &str,
+        video_direction: &str,
+    ) -> Vec<u8> {
         let secure = match self.call.as_ref() {
             Some(d) if d.confirmed => self.audio_key.is_some(),
             _ => self.acct.secure,
@@ -452,7 +504,7 @@ impl Engine {
                 vp,
                 vc.as_deref(),
                 Some(vp + 1),
-                direction,
+                video_direction,
             )),
             None if keep_video_line => {
                 let proto = if secure { "RTP/SAVP" } else { "RTP/AVP" };
@@ -539,12 +591,20 @@ impl Engine {
             send: !held
                 && !matches!(offer.direction.as_str(), "sendonly" | "inactive")
                 && offer.host != "0.0.0.0",
+            recv: true,
         }
     }
 
+    /// The video stream from the other side's SDP (offer or answer). None when nobody sends a picture.
     fn video_from(&self, sdp_text: &str, local_video: Option<u16>) -> Option<Stream> {
         local_video?;
         let v = sdp::parse_video(sdp_text).filter(|v| !v.disabled)?;
+        let we_send = self.call.as_ref().map(|d| d.video_send).unwrap_or(false);
+        let send = we_send && sdp::receives(&v.direction);
+        let recv = sdp::sends(&v.direction);
+        if !send && !recv {
+            return None;
+        }
         Some(Stream {
             remote: MediaEndpoint {
                 host: v.host,
@@ -554,7 +614,8 @@ impl Engine {
             remote_key: v.crypto.as_deref().and_then(crate::srtp::parse_crypto),
             pt: sdp::PT,
             dtmf_pt: None,
-            send: !matches!(v.direction.as_str(), "sendonly" | "inactive"),
+            send,
+            recv,
         })
     }
 
@@ -598,6 +659,8 @@ impl Engine {
         }
         // copies of the messages this extension sends from its other devices (§6)
         m.set("X-LineFacet-Sent", "1");
+        // server-managed groups (server doc 群组短信 §1); the 200 says what the server allows
+        m.set("X-LineFacet-Groups", "1");
         for (k, v) in self.register_headers.clone() {
             m.set(&k, &v);
         }
@@ -648,6 +711,8 @@ impl Engine {
             audio: None,
             sdp_version: 0,
             rang: false,
+            video_send: video.is_some(),
+            remote_video_send: false,
         });
         let body = self.new_offer(video, false, "sendrecv");
         let mut m = self.request("INVITE", &uri, &call_id, &local_hdr, &format!("<{uri}>"));
@@ -728,14 +793,23 @@ impl Engine {
 
     // ---------------------------------------------------------------- incoming calls
 
-    /// Answer the ringing call. `video` = our local video port when accepting the caller's video.
+    /// Answer the ringing call. `video` = our local video port when accepting the caller's video (our camera
+    /// opens). Answered with voice only, the caller's picture still reaches us (on the accept port): the
+    /// caller chose to show it, we did not agree to show ours.
     pub fn answer(&mut self, video: Option<u16>) -> Vec<Action> {
         let Some(p) = self.pending.take() else {
             return vec![];
         };
         let offer_text = String::from_utf8_lossy(&p.req.body).to_string();
         let peer_video = sdp::parse_video(&offer_text).filter(|v| !v.disabled);
-        let video = video.filter(|_| peer_video.is_some());
+        let send_video = video.is_some() && peer_video.is_some();
+        let caller_sends = peer_video
+            .as_ref()
+            .map(|v| sdp::sends(&v.direction))
+            .unwrap_or(false);
+        let video = video
+            .or(self.accept_video_port.filter(|_| caller_sends))
+            .filter(|_| peer_video.is_some());
         self.audio_key = p.offer.secure.then(crate::srtp::new_key);
         self.video_key = match (&peer_video, video) {
             (Some(v), Some(_)) if v.secure => Some(crate::srtp::new_key()),
@@ -754,7 +828,7 @@ impl Engine {
             AUDIO_PORT,
             &p.offer,
             ac.as_deref(),
-            video.map(|vp| (vp, vc.as_deref())),
+            video.map(|vp| (vp, vc.as_deref(), send_video)),
             1,
         );
         let mut m = self.reply(&p.req, 200, "OK", Some(&p.tag));
@@ -801,6 +875,8 @@ impl Engine {
             audio: Some(audio.clone()),
             sdp_version: 1,
             rang: true,
+            video_send: send_video,
+            remote_video_send: caller_sends,
         });
         self.uas_ok = Some(UasOk {
             call_id,
@@ -847,6 +923,24 @@ impl Engine {
         self.reinvite(Some(video_port), Change::AddVideo)
     }
 
+    /// Withdraw our video request while the other side is still being asked (CANCEL; the re-INVITE then
+    /// ends with 487 and the call stays voice-only).
+    pub fn cancel_video(&mut self) -> Vec<Action> {
+        let Some(i) = self
+            .txs
+            .iter()
+            .position(|t| matches!(t.purpose, Purpose::ReInvite(Change::AddVideo)))
+        else {
+            return vec![];
+        };
+        if self.txs[i].provisional {
+            self.cancel_for(i)
+        } else {
+            self.txs[i].cancel_pending = true;
+            vec![]
+        }
+    }
+
     /// Back to voice (re-INVITE with `m=video 0`).
     pub fn drop_video(&mut self) -> Vec<Action> {
         if self.call.as_ref().and_then(|d| d.local_video).is_none() {
@@ -877,7 +971,32 @@ impl Engine {
             Change::Hold(h) => h,
             _ => d.held,
         };
-        let body = self.new_offer(video, keep_line, if held { "inactive" } else { "sendrecv" });
+        let remote_sends = d.remote_video_send;
+        // closing our video while the other side still shows its picture: keep receiving it (recvonly);
+        // when nobody sends any more, the video section goes (port 0)
+        let video = match change {
+            Change::DropVideo if remote_sends => d.local_video,
+            Change::DropVideo => None,
+            _ => video,
+        };
+        let sending = match change {
+            Change::AddVideo => true,
+            Change::DropVideo => false,
+            _ => d.video_send,
+        };
+        let vdir = if held {
+            "inactive"
+        } else if sending {
+            "sendrecv"
+        } else {
+            "recvonly"
+        };
+        let body = self.new_offer_dirs(
+            video,
+            keep_line,
+            if held { "inactive" } else { "sendrecv" },
+            vdir,
+        );
         let Some(mut m) = self.in_dialog("INVITE") else {
             return vec![];
         };
@@ -889,6 +1008,7 @@ impl Engine {
             if change == Change::AddVideo {
                 d.local_video = video;
             }
+            d.video_send = sending;
         }
         self.start(m, Purpose::ReInvite(change))
     }
@@ -919,13 +1039,27 @@ impl Engine {
         )
     }
 
-    /// File message referencing an already uploaded file id.
-    pub fn send_file(&mut self, target_user: &str, id: &str) -> (String, Vec<Action>) {
-        self.message(
-            target_user,
-            FILE_CONTENT_TYPE,
-            messaging::file_message_body(id).into_bytes(),
-        )
+    /// A group action (`{"op":…}` JSON) to `sip:groups@server`; the answer comes back as
+    /// [`Action::GroupAnswer`] with this id.
+    pub fn group_request(&mut self, body: &str) -> (String, Vec<Action>) {
+        let uri = format!("sip:groups@{}", self.acct.domain);
+        let call_id = token(12);
+        let from = format!("<{}>;tag={}", self.aor(), token(6));
+        let mut m = self.request("MESSAGE", &uri, &call_id, &from, &format!("<{uri}>"));
+        m.remove("Contact");
+        m.with_body(GROUP_CONTENT_TYPE, body.as_bytes().to_vec());
+        let acts = self.start(m, Purpose::GroupOp(call_id.clone()));
+        (call_id, acts)
+    }
+
+    /// File message referencing an already uploaded file id; `voice` marks a voice message.
+    pub fn send_file(&mut self, target_user: &str, id: &str, voice: bool) -> (String, Vec<Action>) {
+        let body = if voice {
+            messaging::voice_message_body(id)
+        } else {
+            messaging::file_message_body(id)
+        };
+        self.message(target_user, FILE_CONTENT_TYPE, body.into_bytes())
     }
 
     fn message(&mut self, target: &str, ctype: &str, body: Vec<u8>) -> (String, Vec<Action>) {
@@ -958,6 +1092,10 @@ impl Engine {
     pub fn tick(&mut self, now: u64) -> Vec<Action> {
         self.now = now;
         let mut acts = Vec::new();
+        if self.video_ask.as_ref().map(|a| now >= a.2).unwrap_or(false) {
+            acts.extend(self.answer_video(false)); // nobody answered in 45 s: declined, the call stays voice-only
+            acts.push(Action::VideoAskEnded);
+        }
         let mut i = 0;
         while i < self.txs.len() {
             let t = &mut self.txs[i];
@@ -1014,6 +1152,11 @@ impl Engine {
             }
             Purpose::Register { .. } => vec![Action::Unregistered],
             Purpose::Message(id) => vec![Action::MessageResult { id, code: 408 }],
+            Purpose::GroupOp(id) => vec![Action::GroupAnswer {
+                id,
+                code: 408,
+                body: String::new(),
+            }],
             Purpose::Invite => {
                 if self
                     .call
@@ -1062,10 +1205,12 @@ impl Engine {
         };
         if code < 200 {
             let t = &mut self.txs[i];
+            let asking_video = matches!(t.purpose, Purpose::ReInvite(Change::AddVideo));
             if !t.provisional {
                 t.provisional = true;
                 if t.method == "INVITE" {
-                    t.deadline = self.now + RING_LIMIT;
+                    // server doc 分机视频通话: after 180 the other side is asked; wait at least 45 s
+                    t.deadline = self.now + if asking_video { VIDEO_WAIT } else { RING_LIMIT };
                 }
             }
             if t.cancel_pending {
@@ -1081,6 +1226,8 @@ impl Engine {
             }
             return if ours && (180..200).contains(&code) {
                 vec![Action::Ringing]
+            } else if asking_video && (180..200).contains(&code) {
+                vec![Action::VideoWaiting]
             } else {
                 vec![]
             };
@@ -1150,6 +1297,11 @@ impl Engine {
             Purpose::Invite => self.invite_result(msg, code, &t),
             Purpose::ReInvite(change) => self.reinvite_result(msg, code, &t, change),
             Purpose::Message(id) => vec![Action::MessageResult { id, code }],
+            Purpose::GroupOp(id) => vec![Action::GroupAnswer {
+                id,
+                code,
+                body: String::from_utf8_lossy(&msg.body).to_string(),
+            }],
             Purpose::Control => {
                 if code < 300 {
                     vec![] // the result shows in the next member list
@@ -1228,6 +1380,10 @@ impl Engine {
             // every registration answer tells whether another device is in a call (no header = none)
             let (active, device) = in_call(msg.header("X-LineFacet-Devices"));
             acts.push(Action::OtherDeviceCall { active, device });
+            acts.push(Action::GroupsCaps(
+                msg.header("X-LineFacet-Groups")
+                    .map(|h| h.trim().to_string()),
+            ));
             if let Some(v) = settings_version(msg.header("X-LineFacet-Settings")) {
                 acts.push(Action::SettingsChanged(v));
             }
@@ -1269,6 +1425,12 @@ impl Engine {
                 Some(answer) => {
                     let audio = Self::stream_from(&answer, self.audio_key, false);
                     let local_video = self.call.as_ref().and_then(|d| d.local_video);
+                    if let Some(d) = self.call.as_mut() {
+                        d.remote_video_send = sdp::parse_video(&body)
+                            .filter(|v| !v.disabled)
+                            .map(|v| sdp::sends(&v.direction))
+                            .unwrap_or(false);
+                    }
                     let video = self.video_from(&body, local_video);
                     if video.is_none() {
                         if let Some(d) = self.call.as_mut() {
@@ -1376,11 +1538,19 @@ impl Engine {
                 acts.push(Action::Ended("通话已断开".into()));
                 return acts;
             }
-            if change == Change::AddVideo {
-                if let Some(d) = self.call.as_mut() {
-                    d.local_video = None;
+            if let Some(d) = self.call.as_mut() {
+                match change {
+                    // refused: our camera stays closed; the other side's picture (if any) keeps coming
+                    Change::AddVideo => {
+                        d.video_send = false;
+                        if !d.remote_video_send {
+                            d.local_video = None;
+                            self.video_key = None;
+                        }
+                    }
+                    Change::DropVideo => d.video_send = true,
+                    _ => {}
                 }
-                self.video_key = None;
             }
             acts.push(Action::ReinviteRefused(code));
             return acts;
@@ -1395,10 +1565,22 @@ impl Engine {
             Change::Hold(h) => h,
             _ => self.call.as_ref().map(|d| d.held).unwrap_or(false),
         };
+        let remote_was = self
+            .call
+            .as_ref()
+            .map(|d| d.remote_video_send)
+            .unwrap_or(false);
         let want_video = match change {
-            Change::DropVideo => None,
+            Change::DropVideo if !remote_was => None,
             _ => self.call.as_ref().and_then(|d| d.local_video),
         };
+        let remote_sends = sdp::parse_video(&body)
+            .filter(|v| !v.disabled)
+            .map(|v| sdp::sends(&v.direction))
+            .unwrap_or(false);
+        if let Some(d) = self.call.as_mut() {
+            d.remote_video_send = remote_sends && want_video.is_some();
+        }
         let video = self.video_from(&body, want_video);
         let audio = Self::stream_from(&answer, self.audio_key, held);
         if let Some(d) = self.call.as_mut() {
@@ -1464,6 +1646,23 @@ impl Engine {
                 acts
             }
             "CANCEL" => {
+                // the peer withdraws its video request: 200 for the CANCEL, 487 for the held re-INVITE
+                let ask_matches = self
+                    .video_ask
+                    .as_ref()
+                    .map(|(ask, _, _)| {
+                        ask.header("Call-ID") == Some(call_id.as_str())
+                            && cseq_of(ask).0 == cseq_of(msg).0
+                    })
+                    .unwrap_or(false);
+                if ask_matches {
+                    let (ask, _, _) = self.video_ask.take().expect("checked");
+                    return vec![
+                        Action::Send(self.reply_bytes(msg, 200, "OK")),
+                        Action::Send(self.reply_bytes(&ask, 487, "Request Terminated")),
+                        Action::VideoAskEnded,
+                    ];
+                }
                 let p = self
                     .pending
                     .as_ref()
@@ -1533,6 +1732,12 @@ impl Engine {
             .map(|d| d.confirmed && d.call_id == call_id)
             .unwrap_or(false);
         if in_dialog {
+            if let Some((ask, trying, _)) = self.video_ask.as_ref() {
+                if ask.header("Call-ID") == Some(call_id) && cseq_of(ask).0 == cseq {
+                    return vec![Action::Send(trying.clone())]; // retransmission while the user decides
+                }
+                return vec![Action::Send(self.reply_bytes(msg, 491, "Request Pending"))];
+            }
             return self.on_reinvite(msg);
         }
         if self.busy() {
@@ -1592,8 +1797,50 @@ impl Engine {
         acts
     }
 
-    /// The peer changes the call (hold, video on/off, new address): answer it mirrored, keep our keys.
+    /// Whether a peer's video request waits for the user.
+    pub fn video_requested(&self) -> bool {
+        self.video_ask.is_some()
+    }
+
+    /// The user's answer to the other side's video request. Accept: our camera opens too (sendrecv).
+    /// Decline: our camera stays closed, but the other side's picture still comes (we answer recvonly):
+    /// it chose to show itself, we did not agree to show ourselves.
+    pub fn answer_video(&mut self, accept: bool) -> Vec<Action> {
+        let Some((msg, _, _)) = self.video_ask.take() else {
+            return vec![];
+        };
+        if let Some(d) = self.call.as_mut() {
+            d.video_send = accept;
+        }
+        self.on_reinvite_now(&msg)
+    }
+
+    /// The peer changes the call (hold, video on/off, new address): answer it mirrored, keep our keys. A
+    /// request to add video waits for the user (180 Ringing now, the answer when they choose, at most 45 s).
     fn on_reinvite(&mut self, msg: &Message) -> Vec<Action> {
+        let body = String::from_utf8_lossy(&msg.body).to_string();
+        // The other side opens its camera while ours is closed: ask whether we open ours too. Its picture
+        // does not depend on the answer; changes that do not ask for our camera are answered at once.
+        let opens = sdp::parse_video(&body)
+            .filter(|v| !v.disabled)
+            .map(|v| sdp::sends(&v.direction) && sdp::receives(&v.direction))
+            .unwrap_or(false);
+        let asks_video = opens
+            && self
+                .call
+                .as_ref()
+                .map(|d| !d.remote_video_send && !d.video_send)
+                .unwrap_or(false)
+            && self.accept_video_port.is_some();
+        if asks_video {
+            let trying = self.reply(msg, 180, "Ringing", None).serialize(); // not cached: the answer follows
+            self.video_ask = Some((msg.clone(), trying.clone(), self.now + VIDEO_ASK));
+            return vec![Action::Send(trying), Action::VideoRequest];
+        }
+        self.on_reinvite_now(msg)
+    }
+
+    fn on_reinvite_now(&mut self, msg: &Message) -> Vec<Action> {
         let body = String::from_utf8_lossy(&msg.body).to_string();
         if body.trim().is_empty() {
             // offer-less re-INVITE: offer our current media in the 200 (rare; servers use it for refresh)
@@ -1604,7 +1851,18 @@ impl Engine {
                 .map(|d| d.has_video_line)
                 .unwrap_or(false);
             let held = self.call.as_ref().map(|d| d.held).unwrap_or(false);
-            let offer = self.new_offer(video, keep, if held { "inactive" } else { "sendrecv" });
+            let sending = self.call.as_ref().map(|d| d.video_send).unwrap_or(false);
+            let vdir = match (held, sending) {
+                (true, _) => "inactive",
+                (false, true) => "sendrecv",
+                (false, false) => "recvonly",
+            };
+            let offer = self.new_offer_dirs(
+                video,
+                keep,
+                if held { "inactive" } else { "sendrecv" },
+                vdir,
+            );
             return self.reinvite_ok(msg, offer, vec![]);
         }
         let Some(offer) = sdp::parse_audio_offer(&body) else {
@@ -1616,11 +1874,25 @@ impl Engine {
         };
         let peer_video = sdp::parse_video(&body).filter(|v| !v.disabled);
         let local_video = self.call.as_ref().and_then(|d| d.local_video);
+        let peer_sends = peer_video
+            .as_ref()
+            .map(|v| sdp::sends(&v.direction))
+            .unwrap_or(false);
+        let we_send =
+            peer_video.is_some() && self.call.as_ref().map(|d| d.video_send).unwrap_or(false);
         let keep = match &peer_video {
             None => None,
+            // nobody would send a picture: the video section goes
+            Some(_) if !peer_sends && !we_send => None,
             Some(_) if local_video.is_some() => local_video,
             Some(_) => self.accept_video_port,
         };
+        if let Some(d) = self.call.as_mut() {
+            d.remote_video_send = peer_sends && keep.is_some();
+            if keep.is_none() {
+                d.video_send = false;
+            }
+        }
         if offer.secure && self.audio_key.is_none() {
             self.audio_key = Some(crate::srtp::new_key());
         }
@@ -1656,7 +1928,7 @@ impl Engine {
             AUDIO_PORT,
             &answer_offer,
             ac.as_deref(),
-            keep.map(|vp| (vp, vc.as_deref())),
+            keep.map(|vp| (vp, vc.as_deref(), we_send && !held)),
             version.unwrap_or(2),
         );
         let audio = Self::stream_from(&offer, self.audio_key, held);
@@ -1705,6 +1977,24 @@ impl Engine {
         if ctype.starts_with(conference::CONTENT_TYPE) {
             // member list: answered 200 first, then shown as members — never as a text message
             return vec![ok, Action::ConferenceRoster(body)];
+        }
+        if ctype.starts_with(GROUP_CONTENT_TYPE) {
+            let sent = msg
+                .header("X-LineFacet-Sent")
+                .map(|h| h.contains("to="))
+                .unwrap_or(false);
+            let at = msg
+                .header("X-LineFacet-Time")
+                .and_then(|t| t.trim().parse::<u64>().ok());
+            return vec![
+                ok,
+                Action::Group {
+                    from,
+                    body,
+                    sent,
+                    at,
+                },
+            ];
         }
         if ctype.starts_with("application/vnd.linefacet.session+json") {
             // about this sign-in, from the server: answered 200 first, never shown as a message (§4)
@@ -2138,7 +2428,8 @@ mod tests {
                 Action::OtherDeviceCall {
                     active: false,
                     device: String::new()
-                }
+                },
+                Action::GroupsCaps(None)
             ]
         );
         assert_eq!(e.refresh_after_ms(), 45_000);
@@ -2408,6 +2699,45 @@ mod tests {
         assert_eq!(sent(&acts)[0].method(), Some("ACK"));
         assert!(matches!(&acts[1], Action::Connected { audio, .. } if !audio.send));
         assert_eq!(acts[2], Action::Held(true));
+    }
+
+    #[test]
+    fn group_messages() {
+        // server doc 群组短信: messages come from sip:group-<id>@server, actions go to sip:groups@server
+        let mut e = Engine::new(acct());
+        let body = r#"{"v":1,"group":"group-1a2b3c4d5e6f","seq":3,"id":"m3","from":"1202","time":1798645017,"kind":"text","text":"hi"}"#;
+        let m = format!("MESSAGE sip:1001@x SIP/2.0\r\nVia: SIP/2.0/UDP s;branch=z9hG4bKg\r\nFrom: <sip:group-1a2b3c4d5e6f@NexusLink>;tag=t\r\nTo: <sip:1001@NexusLink>\r\nCall-ID: g1\r\nCSeq: 1 MESSAGE\r\nContent-Type: application/vnd.linefacet.group+json\r\n\r\n{body}");
+        let acts = e.on_sip(m.as_bytes());
+        assert_eq!(sent(&acts)[0].status(), Some(200));
+        assert_eq!(
+            acts[1],
+            Action::Group {
+                from: "group-1a2b3c4d5e6f".into(),
+                body: body.into(),
+                sent: false,
+                at: None
+            }
+        );
+        let (id, acts) = e.group_request(r#"{"op":"list"}"#);
+        let out = sent(&acts).remove(0);
+        assert_eq!(out.header("Content-Type"), Some(GROUP_CONTENT_TYPE));
+        assert!(out.start_line.starts_with("MESSAGE sip:groups@NexusLink"));
+        let reply = format!("SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {};tag=s\r\nCall-ID: {}\r\nCSeq: {}\r\nContent-Type: application/vnd.linefacet.group+json\r\n\r\n{{\"ok\":true,\"groups\":[]}}", out.header("Via").unwrap(), out.header("From").unwrap(), out.header("To").unwrap(), out.header("Call-ID").unwrap(), out.header("CSeq").unwrap());
+        assert_eq!(
+            e.on_sip(reply.as_bytes()),
+            vec![Action::GroupAnswer {
+                id,
+                code: 200,
+                body: r#"{"ok":true,"groups":[]}"#.into()
+            }]
+        );
+        let r = sent(&e.register()).remove(0);
+        assert_eq!(r.header("X-LineFacet-Groups"), Some("1"));
+        let (_, acts) = e.send_file("1202", "0123456789abcdef0123456789abcdef", true);
+        assert_eq!(
+            sent(&acts)[0].body,
+            br#"{"id":"0123456789abcdef0123456789abcdef","voice":true}"#
+        );
     }
 
     #[test]

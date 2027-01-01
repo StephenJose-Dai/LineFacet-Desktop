@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// Raise when assets/terms.txt changes in an important way: everybody is asked again (same rule as Android).
-pub const TERMS_VERSION: u32 = 10;
+pub const TERMS_VERSION: u32 = 11;
 const TERMS: &str = include_str!("../assets/terms.txt");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,6 +41,19 @@ pub struct Extra {
     pub device_limit: Option<String>,
     /// Another device of this extension is in a call (its name, "" = unknown): no dialling but emergency.
     pub other_call: Option<String>,
+    /// The user chose to quit (not just to close the window, which may keep LineFacet online).
+    pub quitting: bool,
+    /// The peer asked for video at this moment (the engine declines by itself after 25 s).
+    pub video_ask: Option<Instant>,
+    /// Our video request is with the other side (180): the button withdraws it.
+    pub video_waiting: bool,
+    /// we send our camera's picture / the other side sends its picture (each side decides for itself)
+    pub video_send: bool,
+    pub video_recv: bool,
+    /// registered with the server right now (group entry, emoji and attachments need it)
+    pub registered: bool,
+    /// asked again after 491 (both sides asked at once): (when, tries)
+    pub video_retry: Option<(Instant, u8)>,
     /// Signed out by the server during a call: the text, acted on when the call ends.
     pub signout_after_call: Option<String>,
     /// The ringing call was answered / declined on another device (for the call log).
@@ -165,6 +178,13 @@ impl Default for Extra {
             reg_error: String::new(),
             device_limit: None,
             other_call: None,
+            quitting: false,
+            video_ask: None,
+            video_waiting: false,
+            video_send: false,
+            video_recv: false,
+            registered: false,
+            video_retry: None,
             signout_after_call: None,
             elsewhere: false,
             ringback: None,
@@ -406,6 +426,81 @@ impl App {
         }
     }
 
+    /// Accept / decline card for the peer's video request, over the call screen.
+    pub(super) fn video_ask_card(&mut self, ctx: &egui::Context) {
+        let Some(at) = self.x.video_ask else {
+            return;
+        };
+        if at.elapsed().as_secs() >= 45 || !self.in_call {
+            self.x.video_ask = None;
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        let left = 45 - at.elapsed().as_secs();
+        egui::Area::new(egui::Id::new("video-ask"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(Color32::WHITE)
+                    .rounding(18.0)
+                    .shadow(egui::epaint::Shadow {
+                        offset: egui::vec2(0.0, 6.0),
+                        blur: 24.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(60),
+                    })
+                    .inner_margin(egui::Margin::same(22.0))
+                    .show(ui, |ui| {
+                        ui.set_width(300.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(th::text(tr("对方请求打开视频"), 18.0, th::INK).strong());
+                            ui.add_space(6.0);
+                            ui.label(th::text(
+                                format!(
+                                    "{}（{left}s）",
+                                    tr("接受后会打开摄像头，通话继续；不选择视为拒绝")
+                                ),
+                                14.0,
+                                th::SECOND,
+                            ));
+                            ui.add_space(14.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(20.0);
+                                if ui
+                                    .add_sized(
+                                        [110.0, 38.0],
+                                        egui::Button::new(th::text(tr("拒绝"), 15.0, th::INK))
+                                            .rounding(19.0),
+                                    )
+                                    .clicked()
+                                {
+                                    self.x.video_ask = None;
+                                    self.send(Command::AnswerVideo(false));
+                                }
+                                ui.add_space(10.0);
+                                if ui
+                                    .add_sized(
+                                        [110.0, 38.0],
+                                        egui::Button::new(th::text(
+                                            tr("接受"),
+                                            15.0,
+                                            Color32::WHITE,
+                                        ))
+                                        .fill(th::ACCENT)
+                                        .rounding(19.0),
+                                    )
+                                    .clicked()
+                                {
+                                    self.x.video_ask = None;
+                                    self.send(Command::AnswerVideo(true));
+                                }
+                            });
+                        });
+                    });
+            });
+    }
+
     pub(super) fn other_call_banner(&mut self, ui: &mut egui::Ui) {
         let Some(d) = self.x.other_call.clone() else {
             return;
@@ -447,6 +542,8 @@ impl App {
                     self.note(format!("{}{code}", tr("短信未送达 ")));
                 }
             }
+            Event::GroupAnswer { id, code, body } => self.on_group_answer(&id, code, &body),
+            Event::GroupsCaps(c) => self.on_groups_caps(c),
             Event::Held(h) => {
                 self.x.on_hold = h;
                 if let Some(a) = &self.audio {
@@ -454,10 +551,38 @@ impl App {
                 }
             }
             Event::ReinviteRefused(c) => {
-                self.note(format!("{}（SIP {c}）", tr("对方没有接受这次更改")));
+                let asked =
+                    std::mem::take(&mut self.x.video_waiting) || self.x.video_retry.is_some();
+                if c == 491
+                    && self.video.is_none()
+                    && self.x.video_retry.map(|r| r.1).unwrap_or(0) < 1
+                {
+                    // both sides asked at once: once more after 1.5 s (server doc 分机视频通话)
+                    self.x.video_retry = Some((Instant::now(), 1));
+                } else if c == 487 {
+                    self.note(tr("已取消视频请求"));
+                } else if asked || matches!(c, 488 | 603) {
+                    self.note(tr("对方未同意打开视频，继续语音通话"));
+                } else {
+                    self.note(format!("{}（SIP {c}）", tr("对方没有接受这次更改")));
+                }
                 if self.video.is_none() {
                     self.call_video = false;
                 }
+            }
+            Event::VideoRequest => {
+                self.x.video_ask = Some(Instant::now());
+                self.x.attention = true;
+                self.note(tr("对方请求打开视频"));
+            }
+            Event::VideoAskEnded => {
+                if self.x.video_ask.take().is_some() {
+                    self.note(tr("视频请求已结束，继续语音通话"));
+                }
+            }
+            Event::VideoWaiting => {
+                self.x.video_waiting = true;
+                self.note(tr("等待对方同意打开视频…"));
             }
             Event::KeyframeRequest => {
                 if let Some(v) = &self.video {
@@ -471,6 +596,7 @@ impl App {
                 self.x.elsewhere = true;
             }
             Event::DeviceLimit(t) => {
+                self.x.registered = false;
                 let t = crate::i18n::tr_dyn(&t);
                 self.note(t.clone());
                 if self.in_call || self.dialing {
@@ -527,7 +653,7 @@ impl App {
                     self.x.sync_due = Some(Instant::now());
                 }
             }
-            Event::Unregistered => {}
+            Event::Unregistered => self.x.registered = false,
             _ => {}
         }
     }
@@ -1066,6 +1192,7 @@ impl App {
                             }
                             if th::soft(ui, &tr("不同意并退出"), th::LIGHT, th::ACCENT).clicked()
                             {
+                                self.x.quitting = true;
                                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                             if th::primary(ui, &tr("同意并继续"), true, 160.0).clicked() {
@@ -1160,6 +1287,49 @@ impl App {
                             changed = true;
                         }
                     }
+                    // sounds added from files on this computer (they are not synced, like on the phone)
+                    let own = tones::imported_list();
+                    if !own.is_empty() {
+                        ui.separator();
+                        ui.label(th::text(tr("我添加的 · 右键删除"), 11.5, th::SECOND));
+                    }
+                    for (id, name) in own {
+                        let r = ui.selectable_label(*value == id, &name);
+                        if r.clicked() {
+                            *value = id.clone();
+                            changed = true;
+                        }
+                        r.context_menu(|ui| {
+                            if ui.button(tr("删除导入的铃声")).clicked() {
+                                if let Some(f) = id.strip_prefix("file:") {
+                                    let _ = std::fs::remove_file(tones::imported_dir().join(f));
+                                }
+                                if *value == id {
+                                    *value = "builtin:0".into();
+                                    changed = true;
+                                }
+                                ui.close_menu();
+                            }
+                        });
+                    }
+                    ui.separator();
+                    if ui.button(tr("从文件添加…")).clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter(&tr("音频"), &["wav", "mp3", "m4a", "aac"])
+                            .pick_file()
+                        {
+                            match tones::import(&p) {
+                                Some(id) => {
+                                    *value = id;
+                                    changed = true;
+                                }
+                                None => ui.ctx().memory_mut(|m| {
+                                    m.data
+                                        .insert_temp(egui::Id::new("tone-import-failed"), true)
+                                }),
+                            }
+                        }
+                    }
                 });
         });
         changed
@@ -1244,6 +1414,24 @@ impl App {
                         .map(|r| (r, Instant::now()));
                 }
                 if changed {
+                    self.prefs_changed();
+                }
+            });
+            ui.add_space(12.0);
+            self.background_card(ui);
+            ui.add_space(12.0);
+            th::card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                th::title(ui, tr("短信"));
+                let mut on = self.x.prefs.enter_sends;
+                if th::toggle(
+                    ui,
+                    &mut on,
+                    &tr("回车键发送消息（关闭时回车换行，Ctrl+Enter 发送）"),
+                )
+                .changed()
+                {
+                    self.x.prefs.enter_sends = on;
                     self.prefs_changed();
                 }
             });
@@ -1356,6 +1544,7 @@ impl App {
                     th::SECOND,
                 ));
                 if th::soft(ui, &tr("退出软件"), th::LIGHT, th::RED).clicked() {
+                    self.x.quitting = true;
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
@@ -1799,16 +1988,31 @@ impl App {
     fn recordings_page(&mut self, ui: &mut egui::Ui) {
         self.back_row(ui, &tr("通话录音"));
         let dir = crate::paths::sub("recordings");
-        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
-            .map(|d| {
-                d.flatten()
-                    .map(|e| e.path())
-                    .filter(|p| p.extension().map(|x| x == "wav").unwrap_or(false))
-                    .collect()
-            })
+        let audio = |p: &std::path::Path| {
+            p.extension()
+                .map(|x| x == "wav" || x == "mp3")
+                .unwrap_or(false)
+        };
+        let stem = |p: &std::path::Path| {
+            p.file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default()
+        };
+        let all: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .map(|d| d.flatten().map(|e| e.path()).filter(|p| audio(p)).collect())
             .unwrap_or_default();
+        // one entry per call: the mixed file, with the two sides (“-我方”, “-对方”) beside it
+        let mut files: Vec<std::path::PathBuf> = all
+            .iter()
+            .filter(|p| !stem(p).ends_with("-我方") && !stem(p).ends_with("-对方"))
+            .cloned()
+            .collect();
         files.sort();
         files.reverse();
+        let side = |f: &std::path::Path, suffix: &str| -> Option<std::path::PathBuf> {
+            let s = format!("{}{suffix}", stem(f));
+            all.iter().find(|p| stem(p) == s).cloned()
+        };
         th::card(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -1823,7 +2027,33 @@ impl App {
                     }
                 });
             });
-            ui.label(th::text(tr("录音以“年月日时分秒-主叫-被叫”命名，双方声音合成一个文件。录音前请告知对方并遵守当地法律。"), 12.0, th::SECOND));
+            ui.horizontal(|ui| {
+                ui.label(th::text(tr("录音格式"), 13.0, th::INK));
+                let mut f = self.x.prefs.record_format.clone();
+                egui::ComboBox::from_id_salt("record-format")
+                    .selected_text(if f == "mp3" {
+                        tr("MP3 · 通用，约 0.24 MB/分钟")
+                    } else {
+                        tr("WAV · 无损，约 1 MB/分钟")
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(
+                            &mut f,
+                            "wav".to_string(),
+                            tr("WAV · 无损，约 1 MB/分钟"),
+                        );
+                        ui.selectable_value(
+                            &mut f,
+                            "mp3".to_string(),
+                            tr("MP3 · 通用，约 0.24 MB/分钟"),
+                        );
+                    });
+                if f != self.x.prefs.record_format {
+                    self.x.prefs.record_format = f;
+                    self.prefs_changed();
+                }
+            });
+            ui.label(th::text(tr("录音以“年月日时分秒-主叫-被叫”命名，双方声音合成一个文件，另存双方各自的声音。录音前请告知对方并遵守当地法律。"), 12.0, th::SECOND));
             if files.is_empty() {
                 ui.label(th::text(tr("还没有录音"), 13.0, th::SECOND));
             }
@@ -1831,19 +2061,35 @@ impl App {
         ui.add_space(10.0);
         let mut play = None;
         let mut delete = None;
+        let mut export = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             for f in &files {
-                let name = f
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_default();
+                let name = stem(f);
+                let (mine, theirs) = (side(f, "-我方"), side(f, "-对方"));
                 th::card(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(th::strong(&name, 14.0, th::INK));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if th::soft(ui, &tr("删除"), th::LIGHT, th::RED).clicked() {
-                                delete = Some(f.clone());
+                                delete = Some(vec![Some(f.clone()), mine.clone(), theirs.clone()]);
+                            }
+                            if th::soft(ui, &tr("导出"), th::LIGHT, th::ACCENT).clicked() {
+                                export = Some(f.clone());
+                            }
+                            if let Some(t) = &theirs {
+                                if th::soft(ui, &tr("只听对方声音"), th::LIGHT, th::ACCENT)
+                                    .clicked()
+                                {
+                                    play = Some(t.clone());
+                                }
+                            }
+                            if let Some(m) = &mine {
+                                if th::soft(ui, &tr("只听我方声音"), th::LIGHT, th::ACCENT)
+                                    .clicked()
+                                {
+                                    play = Some(m.clone());
+                                }
                             }
                             if th::primary(ui, &tr("播放"), true, 72.0).clicked() {
                                 play = Some(f.clone());
@@ -1851,7 +2097,9 @@ impl App {
                         });
                     });
                     if let Some((p, clip)) = &self.x.rec_clip {
-                        if p == f {
+                        if [Some(f.clone()), mine.clone(), theirs.clone()]
+                            .contains(&Some(p.clone()))
+                        {
                             Self::clip_bar(ui, clip);
                         }
                     }
@@ -1862,21 +2110,30 @@ impl App {
         if let Some(f) = play {
             self.x.rec_clip = std::fs::read(&f)
                 .ok()
-                .and_then(|b| crate::tones::wav(&b))
+                .and_then(|b| crate::tones::decode_any(&b))
                 .and_then(|pcm| crate::tones::Clip::start(self.audio_out.as_deref(), Arc::new(pcm)))
                 .map(|c| (f, c));
-        }
-        if let Some(f) = delete {
-            if self
-                .x
-                .rec_clip
-                .as_ref()
-                .map(|(p, _)| *p == f)
-                .unwrap_or(false)
-            {
-                self.x.rec_clip = None;
+            if self.x.rec_clip.is_none() {
+                self.note(tr("录音播放失败"));
             }
-            let _ = std::fs::remove_file(f);
+        }
+        if let Some(f) = export {
+            let name = f
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if let Some(to) = rfd::FileDialog::new().set_file_name(name).save_file() {
+                match std::fs::copy(&f, &to) {
+                    Ok(_) => self.note(format!("{}{}", tr("已导出到 "), to.display())),
+                    Err(e) => self.note(format!("{}{e}", tr("导出失败："))),
+                }
+            }
+        }
+        if let Some(list) = delete {
+            self.x.rec_clip = None;
+            for f in list.into_iter().flatten() {
+                let _ = std::fs::remove_file(f);
+            }
         }
         if self.x.rec_clip.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
@@ -1945,6 +2202,7 @@ impl App {
                         && crate::updater::install(path)
                         && cfg!(windows)
                     {
+                        self.x.quitting = true;
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 }

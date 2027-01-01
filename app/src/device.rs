@@ -444,3 +444,106 @@ mod tests {
         assert_eq!(enc("Lenovo 小新"), "Lenovo%20%E5%B0%8F%E6%96%B0");
     }
 }
+
+/// What the “本机信息” card shows, like the phone: maker, model, processor, system, device id, MAC, memory
+/// and disk (used / total, bytes). Slow on Windows (PowerShell): call it off the UI thread.
+pub struct Details {
+    pub brand: String,
+    pub model: String,
+    pub cpu: String,
+    pub os: String,
+    pub id: String,
+    pub mac: String,
+    pub ram: (u64, u64),
+    pub disk: (u64, u64),
+}
+
+pub fn details(instance: &str) -> Details {
+    let (brand, model) = maker_model();
+    let os = crate::udp::device_info()
+        .split("; ")
+        .find_map(|p| p.strip_prefix("os=").map(|s| s.to_string()))
+        .unwrap_or_default();
+    let (cpu, ram, disk) = if cfg!(windows) {
+        let t = powershell(
+            "$p=(Get-CimInstance Win32_Processor | Select-Object -First 1);$o=Get-CimInstance Win32_OperatingSystem;\
+             $d=Get-PSDrive -Name ($env:SystemDrive.TrimEnd(':'));\
+             [Console]::Out.Write(\"$($p.Name) · $($p.NumberOfLogicalProcessors)|$($o.TotalVisibleMemorySize)|$($o.FreePhysicalMemory)|$($d.Used)|$($d.Free)\")",
+        );
+        let f: Vec<&str> = t.split('|').collect();
+        let n = |i: usize| {
+            f.get(i)
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        (
+            f.first().map(|s| s.trim().to_string()).unwrap_or_default(),
+            (n(1).saturating_sub(n(2)) * 1024, n(1) * 1024),
+            (n(3), n(3) + n(4)),
+        )
+    } else {
+        let info = read("/proc/cpuinfo");
+        let name = info
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("model name")
+                    .and_then(|r| r.split(':').nth(1))
+            })
+            .or_else(|| {
+                info.lines()
+                    .find_map(|l| l.strip_prefix("Hardware").and_then(|r| r.split(':').nth(1)))
+            })
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let mem = read("/proc/meminfo");
+        let kb = |k: &str| {
+            mem.lines()
+                .find_map(|l| l.strip_prefix(k))
+                .and_then(|r| r.split_whitespace().next())
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0)
+                * 1024
+        };
+        let (total, avail) = (kb("MemTotal:"), kb("MemAvailable:"));
+        let df = Command::new("df")
+            .args(["-kP", &crate::paths::data_dir().display().to_string()])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        let cols: Vec<u64> = df
+            .lines()
+            .nth(1)
+            .map(|l| {
+                l.split_whitespace()
+                    .skip(1)
+                    .take(3)
+                    .filter_map(|v| v.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let disk = if cols.len() == 3 {
+            (cols[1] * 1024, cols[0] * 1024)
+        } else {
+            (0, 0)
+        };
+        (
+            format!("{name} · {cores}"),
+            (total.saturating_sub(avail), total),
+            disk,
+        )
+    };
+    Details {
+        brand: clean(&brand),
+        model: clean(&model),
+        cpu,
+        os,
+        id: device_id(instance),
+        mac: mac(),
+        ram,
+        disk,
+    }
+}

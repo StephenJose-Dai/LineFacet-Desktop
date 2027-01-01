@@ -1,7 +1,7 @@
 //! The user's settings that are the same on every device (synced through the server, see
 //! docs/server/设置同步.md), plus device-only ones. Stored in `settings/prefs.json`.
 //!
-//! Synced: ringtone, message tone, waiting tone, key tones, auto-record, recording format, SRTP, language,
+//! Synced: ringtone, message tone, waiting tone, key tones, auto-record, recording format, SRTP, language, Enter key,
 //! blocking rules and the voicemail connection (not its token — each device gets its own from the admin).
 
 use linefacet_engine::block::Rules;
@@ -17,6 +17,8 @@ pub struct Prefs {
     pub record_format: String,
     pub secure: bool,
     pub lang: String,
+    /// Enter sends a message (otherwise it makes a new line and Ctrl+Enter sends).
+    pub enter_sends: bool,
     pub rules: Rules,
     pub vm_scheme: String,
     pub vm_host: String,
@@ -29,6 +31,9 @@ pub struct Prefs {
     // ---- this device only
     pub guide_version: String,
     pub instance: String,
+    /// Closing the window keeps LineFacet online (minimised); the picture behind calls ("bing" / "none").
+    pub keep_online: bool,
+    pub backdrop: String,
 }
 
 impl Default for Prefs {
@@ -42,6 +47,7 @@ impl Default for Prefs {
             record_format: "wav".into(),
             secure: false,
             lang: "auto".into(),
+            enter_sends: false,
             rules: Rules {
                 calls: true,
                 sms: true,
@@ -56,6 +62,8 @@ impl Default for Prefs {
             version: 0,
             guide_version: String::new(),
             instance: String::new(),
+            keep_online: true,
+            backdrop: "bing".into(),
         }
     }
 }
@@ -88,6 +96,12 @@ impl Prefs {
         p.version = v.get("version").and_then(|x| x.as_u64()).unwrap_or(0);
         p.guide_version = st(&v, "guide_version", "");
         p.instance = st(&v, "instance", "");
+        p.keep_online = bo(&v, "keep_online", true);
+        p.backdrop = if st(&v, "backdrop", "bing") == "none" {
+            "none".into()
+        } else {
+            "bing".into()
+        };
         if p.instance.len() != 36 {
             p.instance = new_uuid();
             p.save();
@@ -102,6 +116,8 @@ impl Prefs {
             "version": self.version,
             "guide_version": self.guide_version,
             "instance": self.instance,
+            "keep_online": self.keep_online,
+            "backdrop": self.backdrop,
         });
         let p = path();
         let tmp = p.with_extension("tmp");
@@ -121,7 +137,7 @@ impl Prefs {
         json!({
             "ringtone": self.ring, "sms_tone": self.sms_tone, "wait_tone": self.wait_tone,
             "key_tones": self.key_tones, "auto_record": self.auto_record, "record_format": self.record_format,
-            "srtp": self.secure, "language": self.lang,
+            "srtp": self.secure, "language": self.lang, "enter_sends": self.enter_sends,
             "blocking": serde_json::to_value(&self.rules).unwrap_or(Value::Null),
             "voicemail": {"scheme": self.vm_scheme, "host": self.vm_host, "port": self.vm_port,
                           "realtime": self.vm_realtime, "realtime_port": self.vm_rt_port},
@@ -131,7 +147,12 @@ impl Prefs {
     /// Take settings from another device. Unknown keys are ignored, missing ones keep their value.
     pub fn apply_synced(&mut self, s: &Value) {
         let tone = |v: String, d: &str| {
-            if v == "silent"
+            let own = v
+                .strip_prefix("file:")
+                .map(|f| !f.contains(['/', '\\']) && crate::tones::imported_dir().join(f).is_file())
+                .unwrap_or(false);
+            if own
+                || v == "silent"
                 || v.strip_prefix("builtin:").map(|n| n.parse::<u32>().is_ok()) == Some(true)
             {
                 v
@@ -146,6 +167,7 @@ impl Prefs {
         self.auto_record = bo(s, "auto_record", self.auto_record);
         self.record_format = st(s, "record_format", &self.record_format);
         self.secure = bo(s, "srtp", self.secure);
+        self.enter_sends = bo(s, "enter_sends", self.enter_sends);
         let lang = st(s, "language", &self.lang);
         if ["auto", "simp", "trad", "en"].contains(&lang.as_str()) {
             self.lang = lang;

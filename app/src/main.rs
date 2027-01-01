@@ -10,6 +10,8 @@
 //! builds with `--features gui`.
 
 #[cfg(feature = "gui")]
+mod brands;
+#[cfg(feature = "gui")]
 mod countries;
 #[cfg(feature = "gui")]
 mod device;
@@ -17,6 +19,8 @@ mod device;
 mod emoji;
 #[cfg(feature = "gui")]
 mod files;
+#[cfg(feature = "gui")]
+mod groups;
 #[cfg(feature = "gui")]
 mod gui;
 #[cfg(feature = "gui")]
@@ -27,6 +31,8 @@ mod instance;
 mod media;
 #[cfg(feature = "gui")]
 mod mediaprep;
+#[cfg(feature = "gui")]
+mod mp3;
 #[cfg(feature = "gui")]
 mod paths;
 #[cfg(feature = "gui")]
