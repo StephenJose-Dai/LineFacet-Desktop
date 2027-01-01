@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Release helper for the build workflow (runs on Linux and Windows runners, stdlib only).
 
-  check VERSION [--latest TAG]   validate VERSION (X.Y.Z, digits, no leading zeros) and that it is
-                                 newer than the latest published release; prints the clean version
+  check VERSION [--latest TAG]   validate VERSION (X.Y.Z, digits; leading zeros are dropped, so
+                                 27.0101.1622 becomes 27.101.1622; each part at most 65535) and that it
+                                 is newer than the latest published release; prints the clean version
   set-version VERSION            write VERSION into the workspace Cargo.toml, so the binary
                                  (env!("CARGO_PKG_VERSION")), .deb and .rpm all carry it
   notes --version V --notes N --out FILE
@@ -30,13 +31,26 @@ def parse(v):
     return tuple(int(x) for x in m.groups()) if m else None
 
 
-def cmd_check(a):
-    v = "".join(a.version.split())
+def clean(v):
+    """27.0101.1622 -> 27.101.1622: a leading zero is dropped (Cargo and the .deb/.rpm tools refuse it), so a
+    date-style number such as 年.月日.时分 can be typed as it is read. None when it is not three numbers."""
+    v = "".join((v or "").split())
     if v[:1] in ("v", "V"):
         v = v[1:]
-    if not parse(v):
-        fail(f"版本号 {a.version!r} 格式不对，应为 主.次.修订 三段数字，例如 0.6.0 或 26.12.270100（不能有前导 0）")
-    latest = (a.latest or "").strip().lstrip("vV")
+    parts = v.split(".")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        return None
+    return ".".join(str(int(p)) for p in parts)
+
+
+def cmd_check(a):
+    v = clean(a.version)
+    if not v or not parse(v):
+        fail(f"版本号 {a.version!r} 格式不对，应为 主.次.修订 三段数字，例如 0.12.0 或 27.0101.1622")
+    if any(int(x) > 65535 for x in v.split(".")):
+        # Windows file versions (the .exe and the Inno Setup wizard) allow 0–65535 in each part
+        fail(f"版本号 {v} 每一段不能大于 65535（Windows 安装包的限制），例如 27.0101.1622 可以，27.12.270100 不行")
+    latest = clean(a.latest or "") or ""
     if latest and parse(latest) and parse(v) <= parse(latest):
         fail(f"版本号 {v} 必须比已发布的最新版本 {latest} 新")
     print(v)
