@@ -136,7 +136,16 @@ def cmd_manifest(a):
                       "name": n, "size": os.path.getsize(path), "sha256": h.hexdigest()})
     if not files:
         fail(f"{a.dir} 里没有安装包")
-    doc = {"schema": 1, "version": parse(a.version) and a.version, "notes": a.notes.replace("\\n", "\n"), "files": files}
+    # download mirrors (update-mirrors.txt), so apps already installed also use the current list
+    mirrors = []
+    mpath = os.path.join(ROOT, "update-mirrors.txt")
+    if os.path.exists(mpath):
+        for line in open(mpath, encoding="utf-8"):
+            line = line.strip()
+            if line and not line.startswith("#") and re.fullmatch(r"https://[A-Za-z0-9.-]+(/[A-Za-z0-9._/-]*)?", line):
+                mirrors.append(line.rstrip("/"))
+    doc = {"schema": 1, "version": parse(a.version) and a.version, "notes": a.notes.replace("\\n", "\n"), "files": files,
+           "mirrors": mirrors}
     with open(os.path.join(a.dir, "update.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(doc, f, ensure_ascii=False, indent=1)
     print(f"update.json: {len(files)} 个安装包")

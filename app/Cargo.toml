@@ -15,7 +15,7 @@ path = "src/main.rs"
 # The `gui` feature pulls the window and media stack; the release is built with `--features gui`.
 [features]
 default = []
-gui = ["dep:eframe", "dep:egui", "dep:cpal", "dep:nokhwa", "dep:openh264", "dep:hound", "dep:ureq", "dep:rfd", "dep:serde_json", "dep:image", "dep:aes", "dep:ctr", "dep:hmac", "dep:sha1", "dep:getrandom", "dep:base64", "dep:aes-gcm", "dep:sha2", "dep:symphonia"]
+gui = ["dep:eframe", "dep:egui", "dep:cpal", "dep:nokhwa", "dep:openh264", "dep:hound", "dep:ureq", "dep:rfd", "dep:serde_json", "dep:image", "dep:aes", "dep:ctr", "dep:hmac", "dep:sha1", "dep:getrandom", "dep:base64", "dep:aes-gcm", "dep:sha2", "dep:symphonia", "dep:tray-icon", "dep:mp4", "dep:gtk", "dep:zbus", "dep:windows"]
 
 [dependencies]
 linefacet-engine = { path = "../engine" }
@@ -42,6 +42,20 @@ base64 = { version = "0.22", optional = true }
 aes-gcm = { version = "0.10", optional = true }
 sha2 = { version = "0.10", optional = true }
 
+# tray icon (Windows: own card menu; Linux: the desktop's indicator menu, needs a GTK loop of its own)
+tray-icon = { version = "0.19", optional = true, default-features = false }
+# in-app video player: the H.264 track of an MP4 (decoded with openh264, audio with symphonia)
+mp4 = { version = "0.14", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = { version = "0.18", optional = true }
+# system location on Linux: GeoClue2 over D-Bus
+zbus = { version = "4", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+# system location (Windows.Devices.Geolocation) and showing the window again from the tray
+windows = { version = "0.58", optional = true, features = ["Devices_Geolocation", "Foundation", "Win32_Foundation", "Win32_System_WinRT", "Win32_UI_WindowsAndMessaging"] }
+
 # Windows on ARM: many devices only ship OpenGL 1.1 by default, so draw with wgpu (Direct3D 12) there.
 [target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]
 eframe = { version = "0.29", optional = true, features = ["wgpu"] }
@@ -65,7 +79,7 @@ extended-description = "LineFacet 桌面软电话：界面与手机版一致。�
 section = "comm"
 priority = "optional"
 depends = "libc6, libasound2 | libasound2t64, libgl1 | libegl1, libxkbcommon0, libx11-6, libxcursor1, libxi6, libxrandr2"
-recommends = "fonts-noto-cjk | fonts-wqy-microhei | fonts-wqy-zenhei, xdg-utils"
+recommends = "fonts-noto-cjk | fonts-wqy-microhei | fonts-wqy-zenhei, xdg-utils, libayatana-appindicator3-1 | libappindicator3-1, geoclue-2.0"
 assets = [
     ["target/release/linefacet", "usr/bin/", "755"],
     ["../packaging/linefacet.desktop", "usr/share/applications/", "644"],

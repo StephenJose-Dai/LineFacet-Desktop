@@ -194,6 +194,7 @@ pub fn install_style(ctx: &egui::Context) {
     v.panel_fill = Color32::TRANSPARENT;
     v.window_fill = CARD;
     v.window_rounding = Rounding::same(16.0);
+    v.menu_rounding = Rounding::same(18.0);
     v.window_shadow = Shadow {
         offset: Vec2::new(0.0, 6.0),
         blur: 24.0,
@@ -260,6 +261,18 @@ const ICON_FILES: &[(&str, &[u8])] = icon_files!(
     "ic_message",
     "ic_paperclip",
     "ic_smile",
+    "ic_msg_voice",
+    "ic_msg_keyboard",
+    "ic_msg_smile",
+    "ic_msg_plus",
+    "ic_msg_send",
+    "ic_msg_image",
+    "ic_msg_camera",
+    "ic_msg_file",
+    "ic_msg_location",
+    "ic_msg_heart",
+    "ic_msg_live",
+    "ic_msg_mic",
 );
 pub const LOGO_256: &[u8] = include_bytes!("../assets/icons/logo_256.png");
 
@@ -795,4 +808,68 @@ pub fn badge(ui: &mut Ui, n: usize) {
     ui.painter().rect_filled(rect, 9.0, CALL_RED);
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, Color32::WHITE);
+}
+
+/// Inside a right-click / long-press menu: every entry a capsule (WeChat style). Call first in the menu.
+pub fn capsule_menu(ui: &mut Ui) {
+    let s = ui.style_mut();
+    s.spacing.button_padding = Vec2::new(16.0, 8.0);
+    s.spacing.item_spacing.y = 6.0;
+    s.visuals.button_frame = true;
+    let soft = Color32::from_rgb(0xf1, 0xf2, 0xfa);
+    let over = Color32::from_rgb(0xe8, 0xe5, 0xff);
+    for (w, fill) in [
+        (&mut s.visuals.widgets.inactive, soft),
+        (&mut s.visuals.widgets.hovered, over),
+        (&mut s.visuals.widgets.active, over),
+        (&mut s.visuals.widgets.open, over),
+    ] {
+        w.rounding = Rounding::same(18.0);
+        w.weak_bg_fill = fill;
+        w.bg_fill = fill;
+        w.bg_stroke = egui::Stroke::NONE;
+        w.expansion = 0.0;
+    }
+    ui.set_min_width(176.0);
+}
+
+/// The card a custom pop-up menu sits in (white, round, soft shadow).
+pub fn menu_card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    egui::Frame::none()
+        .fill(Color32::WHITE)
+        .rounding(18.0)
+        .shadow(Shadow {
+            offset: Vec2::new(0.0, 6.0),
+            blur: 22.0,
+            spread: 0.0,
+            color: Color32::from_black_alpha(40),
+        })
+        .inner_margin(egui::Margin::same(10.0))
+        .show(ui, |ui| {
+            capsule_menu(ui);
+            ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), add)
+                .inner
+        })
+        .inner
+}
+
+/// A capsule entry in red (删除 and the like).
+pub fn danger_button(ui: &mut Ui, label: &str) -> Response {
+    ui.add(egui::Button::new(text(label, 14.5, RED)).fill(Color32::from_rgb(0xfd, 0xee, 0xf0)))
+}
+
+/// Just the icon, no disc behind it (the composer's tool row): darker when pointed at.
+pub fn plain_icon(ui: &mut Ui, icons: &Icons, icon: &str, d: f32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(d), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let c = if resp.hovered() { INK } else { SECOND };
+        icons.paint(
+            ui,
+            icon,
+            Rect::from_center_size(rect.center(), Vec2::splat(d * 0.72)),
+            c,
+        );
+    }
+    resp
 }

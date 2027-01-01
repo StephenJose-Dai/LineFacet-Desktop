@@ -15,13 +15,6 @@ pub fn is_image(name: &str) -> bool {
     )
 }
 
-pub fn is_video(name: &str) -> bool {
-    matches!(
-        ext(name).as_str(),
-        "mp4" | "mov" | "mkv" | "webm" | "avi" | "3gp" | "m4v"
-    )
-}
-
 fn ext(name: &str) -> String {
     name.rsplit('.').next().unwrap_or("").to_ascii_lowercase()
 }
@@ -94,6 +87,9 @@ pub fn video_ffmpeg(path: &Path) -> Option<std::path::PathBuf> {
             "scale=1280:1280:force_original_aspect_ratio=decrease:force_divisible_by=2",
             "-c:v",
             "libx264",
+            // 8-bit 4:2:0: what every phone and the app's own player decode (not 4:4:4 / 10-bit)
+            "-pix_fmt",
+            "yuv420p",
             "-preset",
             "veryfast",
             "-crf",

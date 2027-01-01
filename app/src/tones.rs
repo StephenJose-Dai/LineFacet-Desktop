@@ -521,10 +521,13 @@ pub fn decode_any(bytes: &[u8]) -> Option<Pcm> {
         )
         .ok()?;
     let mut format = probed.format;
-    let track = format.default_track()?.clone();
-    let mut dec = symphonia::default::get_codecs()
-        .make(&track.codec_params, &DecoderOptions::default())
-        .ok()?;
+    // a video file has its picture track first: take the first track there is a decoder for
+    let (track, mut dec) = format.tracks().iter().find_map(|t| {
+        symphonia::default::get_codecs()
+            .make(&t.codec_params, &DecoderOptions::default())
+            .ok()
+            .map(|d| (t.clone(), d))
+    })?;
     let mut rate = track.codec_params.sample_rate.unwrap_or(8000);
     let mut out: Vec<i16> = Vec::new();
     while let Ok(packet) = format.next_packet() {

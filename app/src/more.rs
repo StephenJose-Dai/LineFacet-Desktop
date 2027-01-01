@@ -50,6 +50,8 @@ pub struct Extra {
     /// we send our camera's picture / the other side sends its picture (each side decides for itself)
     pub video_send: bool,
     pub video_recv: bool,
+    /// we asked to open video and have no answer yet (a 180 turns it into video_waiting)
+    pub video_asking: bool,
     /// registered with the server right now (group entry, emoji and attachments need it)
     pub registered: bool,
     /// asked again after 491 (both sides asked at once): (when, tries)
@@ -83,7 +85,7 @@ pub struct Extra {
     pub sms_search: String,
     pub show_pass: bool,
     // reports
-    locator: Option<Locator>,
+    pub(super) locator: Option<Locator>,
     pub loc: Loc,
     pub sent_location: String,
     device_report: Arc<Mutex<String>>,
@@ -103,6 +105,7 @@ pub struct Extra {
     pub update: Arc<Mutex<crate::updater::State>>,
     update_checked: bool,
     auto_login_tried: bool,
+    pub started: Instant,
     pub emoji: Option<Rc<crate::emoji::Emoji>>,
 }
 
@@ -183,6 +186,7 @@ impl Default for Extra {
             video_waiting: false,
             video_send: false,
             video_recv: false,
+            video_asking: false,
             registered: false,
             video_retry: None,
             signout_after_call: None,
@@ -228,6 +232,7 @@ impl Default for Extra {
             update: Default::default(),
             update_checked: false,
             auto_login_tried: false,
+            started: Instant::now(),
             emoji: None,
         }
     }
@@ -289,7 +294,7 @@ const GUIDE: &[(&str, &str, &str)] = &[
     ("nav_contacts", "给联系人换上铃声", "每个联系人都可以设置专属来电铃声和等待音，听声音就知道是谁打来的。"),
     ("nav_sms", "短信和通话录音", "同一个号码的短信归在一起，可以一次发给多个人。通话时点“录音”，或在设置里打开自动录音。录音前请告知对方。"),
     ("nav_settings", "自己决定拦截谁", "在“设置 > 骚扰拦截”添加号码、号段或短信关键词。点开通话或短信记录，也能直接加入黑名单。"),
-    ("window", "最后一步，不漏接电话", "点右上角的 — 把窗口收起，LineFacet 仍在接听来电；点 ✕ 会退出，退出后收不到来电。设置会和你手机上的 LineFacet 同步。"),
+    ("window", "最后一步，不漏接电话", "点右上角的 — 把窗口收起，LineFacet 仍在接听来电；点 × 可以选“关闭窗口”（在托盘继续接听，点托盘图标重新打开）或“退出软件”（退出后收不到来电）。设置会和你手机上的 LineFacet 同步。"),
 ];
 
 impl App {
@@ -525,6 +530,13 @@ impl App {
         ui.add_space(8.0);
     }
 
+    /// Ask the system for the position again now.
+    pub(super) fn relocate(&mut self) {
+        if let Some(l) = &self.x.locator {
+            l.refresh();
+        }
+    }
+
     pub(super) fn more_event(&mut self, e: Event) {
         match e {
             Event::MessageResult { id, code } => {
@@ -551,6 +563,14 @@ impl App {
                 }
             }
             Event::ReinviteRefused(c) => {
+                let was_asking = std::mem::take(&mut self.x.video_asking);
+                if was_asking && !self.x.video_waiting && c == 488 && self.video.is_none() {
+                    self.note(tr(
+                        "对方当前不能视频（对方的网络设置或软件不支持），继续语音通话",
+                    ));
+                    self.call_video = false;
+                    return;
+                }
                 let asked =
                     std::mem::take(&mut self.x.video_waiting) || self.x.video_retry.is_some();
                 if c == 491
@@ -752,7 +772,11 @@ impl App {
             }
         }
         // sign in by itself with a remembered password (like the phone after a restart)
-        if !self.x.auto_login_tried && self.x.terms_ok && self.x.loc != Loc::Searching {
+        // (do not wait for the location for more than a few seconds: it may take long or never come)
+        if !self.x.auto_login_tried
+            && self.x.terms_ok
+            && (self.x.loc != Loc::Searching || self.x.started.elapsed().as_secs() >= 6)
+        {
             self.x.auto_login_tried = true;
             if self.remember
                 && !self.pass.is_empty()
@@ -1300,6 +1324,7 @@ impl App {
                             changed = true;
                         }
                         r.context_menu(|ui| {
+                            crate::theme::capsule_menu(ui);
                             if ui.button(tr("删除导入的铃声")).clicked() {
                                 if let Some(f) = id.strip_prefix("file:") {
                                     let _ = std::fs::remove_file(tones::imported_dir().join(f));
@@ -1594,7 +1619,7 @@ impl App {
                 for (i, n) in self.x.prefs.rules.numbers.iter().enumerate() {
                     ui.horizontal(|ui| {
                         ui.label(th::text(n, 14.0, th::INK));
-                        if ui.small_button("✕").on_hover_text(tr("移除")).clicked() {
+                        if ui.small_button("×").on_hover_text(tr("移除")).clicked() {
                             remove = Some(i);
                         }
                     });
@@ -1622,7 +1647,7 @@ impl App {
                 let mut remove = None;
                 ui.horizontal_wrapped(|ui| {
                     for (i, w) in self.x.prefs.rules.words.iter().enumerate() {
-                        if th::soft(ui, &format!("{w}  ✕"), th::LIGHT, th::INK).clicked() {
+                        if th::soft(ui, &format!("{w}  ×"), th::LIGHT, th::INK).clicked() {
                             remove = Some(i);
                         }
                     }

@@ -17,6 +17,42 @@ pub struct Release {
     pub name: String,
     pub size: u64,
     pub sha256: String,
+    /// download mirrors named in update.json (added to the built-in list)
+    pub mirrors: Vec<String>,
+}
+
+/// GitHub download mirrors built in (update-mirrors.txt, the same list as the phone): each is a prefix put in
+/// front of the full GitHub address. GitHub itself is always tried too. Third-party sites come and go; every
+/// download is checked (SHA-256), so a broken one is just skipped.
+const BUILT_IN_MIRRORS: &str = include_str!("../../update-mirrors.txt");
+
+fn mirror_ok(m: &str) -> bool {
+    let rest = match m.strip_prefix("https://") {
+        Some(r) => r,
+        None => return false,
+    };
+    !rest.is_empty()
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".-/_".contains(c))
+        && !rest.starts_with(['.', '/'])
+}
+
+/// The GitHub address, then the same address through every mirror (each once).
+pub fn sources(url: &str, extra: &[String]) -> Vec<String> {
+    let mut out = vec![url.to_string()];
+    let lines = BUILT_IN_MIRRORS
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty() && !l.starts_with('#'));
+    for m in extra.iter().cloned().chain(lines) {
+        let m = m.trim().trim_end_matches('/').to_string();
+        let full = format!("{m}/{url}");
+        if mirror_ok(&m) && !out.contains(&full) {
+            out.push(full);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -99,33 +135,87 @@ pub fn parse(text: &str) -> Option<Release> {
         name,
         size: f.get("size").and_then(|x| x.as_u64()).unwrap_or(0),
         sha256,
+        mirrors: v
+            .get("mirrors")
+            .and_then(|m| m.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .filter(|m| mirror_ok(m))
+                    .take(32)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(60))
-        .build()
-}
-
+/// Read update.json from GitHub and every mirror at once; the newest good answer within a short grace period
+/// after the first one wins (a mirror may still hold an older copy).
 pub fn check(state: Arc<Mutex<State>>) {
     *state.lock().unwrap() = State::Checking;
     std::thread::spawn(move || {
         let url = format!("https://github.com/{REPO}/releases/latest/download/update.json");
-        let r = agent()
-            .get(&url)
-            .call()
-            .ok()
-            .and_then(|r| r.into_string().ok());
-        *state.lock().unwrap() = match r.as_deref().and_then(parse) {
+        let list = sources(&url, &[]);
+        let (tx, rx) = std::sync::mpsc::channel::<Option<Release>>();
+        for u in list.clone() {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                let r = ureq::AgentBuilder::new()
+                    .timeout_connect(Duration::from_secs(8))
+                    .timeout(Duration::from_secs(15))
+                    .build()
+                    .get(&u)
+                    .call()
+                    .ok()
+                    .and_then(|r| {
+                        let mut s = String::new();
+                        r.into_reader().take(1 << 20).read_to_string(&mut s).ok()?;
+                        parse(&s)
+                    });
+                let _ = tx.send(r);
+            });
+        }
+        drop(tx);
+        let started = std::time::Instant::now();
+        let mut first_ok: Option<std::time::Instant> = None;
+        let mut best: Option<Release> = None;
+        let mut answered = 0;
+        while answered < list.len() {
+            let wait = match first_ok {
+                Some(t) => Duration::from_millis(2500).saturating_sub(t.elapsed()),
+                None => Duration::from_secs(16).saturating_sub(started.elapsed()),
+            };
+            if wait.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(wait) {
+                Ok(r) => {
+                    answered += 1;
+                    if let Some(rel) = r {
+                        first_ok.get_or_insert_with(std::time::Instant::now);
+                        if best
+                            .as_ref()
+                            .map(|b| newer(&rel.version, &b.version))
+                            .unwrap_or(true)
+                        {
+                            best = Some(rel);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        *state.lock().unwrap() = match best {
             Some(rel) if newer(&rel.version, env!("CARGO_PKG_VERSION")) => State::Found(rel),
             Some(_) => State::Latest,
-            None => State::Failed("检查更新失败，请稍后再试".into()),
+            None => State::Failed("检查更新失败：GitHub 和加速源都连不上，请稍后再试".into()),
         };
     });
 }
 
+/// Download the installer: GitHub first, then each mirror. A source that fails or stalls is left and the next
+/// continues where the file stopped (Range); the whole file is checked against the SHA-256 at the end.
 pub fn download(state: Arc<Mutex<State>>, rel: Release) {
     *state.lock().unwrap() = State::Downloading(rel.clone(), 0);
     std::thread::spawn(move || {
@@ -133,49 +223,108 @@ pub fn download(state: Arc<Mutex<State>>, rel: Release) {
             "https://github.com/{REPO}/releases/download/{}/{}",
             rel.version, rel.name
         );
-        let result = (|| -> Result<std::path::PathBuf, String> {
-            let resp = agent()
-                .get(&url)
-                .call()
-                .map_err(|_| "下载失败，请检查网络".to_string())?;
-            let mut reader = resp.into_reader().take(1 << 30);
-            let mut hasher = Sha256::new();
-            let dir = crate::paths::sub("updates");
-            let path = dir.join(&rel.name);
-            let part = dir.join(format!("{}.part", rel.name));
-            let mut out = std::fs::File::create(&part).map_err(|e| e.to_string())?;
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut got = 0u64;
-            loop {
-                let n = reader
-                    .read(&mut buf)
-                    .map_err(|_| "下载中断，请重试".to_string())?;
-                if n == 0 {
-                    break;
+        let dir = crate::paths::sub("updates");
+        let path = dir.join(&rel.name);
+        let part = dir.join(format!("{}.part", rel.name));
+        let mut last = String::from("下载失败，请检查网络");
+        let mut result: Option<std::path::PathBuf> = None;
+        'sources: for round in 0..2 {
+            for src in sources(&url, &rel.mirrors) {
+                match fetch(&src, &part, &rel, &state) {
+                    Ok(true) => {}
+                    Ok(false) => continue, // this source stopped early: the next one continues
+                    Err(e) => {
+                        last = e;
+                        continue;
+                    }
                 }
-                hasher.update(&buf[..n]);
-                std::io::Write::write_all(&mut out, &buf[..n]).map_err(|e| e.to_string())?;
+                // complete: check it
+                match sha256_of(&part) {
+                    Some(h) if h == rel.sha256 => {
+                        if std::fs::rename(&part, &path).is_ok() {
+                            result = Some(path.clone());
+                        } else {
+                            last = "无法保存安装包".into();
+                        }
+                        break 'sources;
+                    }
+                    _ => {
+                        // a source sent a wrong file: start over from the next one
+                        let _ = std::fs::remove_file(&part);
+                        last = "安装包校验失败，已换下一个下载源".into();
+                    }
+                }
+            }
+            if round == 0 {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+        *state.lock().unwrap() = match result {
+            Some(p) => State::Ready(rel, p),
+            None => State::Failed(last),
+        };
+    });
+}
+
+/// Append to `part` from `src`, starting where it stops. Ok(true): the file is complete (size reached or the
+/// source ended normally); Ok(false): the source stopped early; Err: it refused.
+fn fetch(
+    src: &str,
+    part: &std::path::Path,
+    rel: &Release,
+    state: &Arc<Mutex<State>>,
+) -> Result<bool, String> {
+    use std::io::Write;
+    let have = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    if rel.size > 0 && have >= rel.size {
+        return Ok(true);
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(25))
+        .build();
+    let mut req = agent.get(src);
+    if have > 0 {
+        req = req.set("Range", &format!("bytes={have}-"));
+    }
+    let resp = req.call().map_err(|_| "下载源连不上".to_string())?;
+    let mut out = if have > 0 && resp.status() == 206 {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(part)
+            .map_err(|e| e.to_string())?
+    } else {
+        std::fs::File::create(part).map_err(|e| e.to_string())? // whole file from the start
+    };
+    let mut got = if resp.status() == 206 { have } else { 0 };
+    let mut reader = resp.into_reader().take(1 << 30);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
                 got += n as u64;
                 *state.lock().unwrap() = State::Downloading(rel.clone(), got);
             }
-            drop(out);
-            let hex: String = hasher
-                .finalize()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
-            if hex != rel.sha256 {
-                let _ = std::fs::remove_file(&part);
-                return Err("安装包校验失败，已删除".into());
-            }
-            std::fs::rename(&part, &path).map_err(|e| e.to_string())?;
-            Ok(path)
-        })();
-        *state.lock().unwrap() = match result {
-            Ok(p) => State::Ready(rel, p),
-            Err(e) => State::Failed(e),
-        };
-    });
+            Err(_) => return Ok(false),
+        }
+    }
+    Ok(rel.size == 0 || got >= rel.size)
+}
+
+fn sha256_of(p: &std::path::Path) -> Option<String> {
+    let mut f = std::fs::File::open(p).ok()?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Start the installer. Windows: the setup wizard (it closes LineFacet itself); Linux: the system's

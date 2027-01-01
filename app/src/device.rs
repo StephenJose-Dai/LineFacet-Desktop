@@ -73,9 +73,22 @@ impl Loc {
     pub fn text(&self) -> String {
         match self {
             Loc::Searching => "正在确定位置…".into(),
-            Loc::Off => "电脑的定位服务已关闭".into(),
-            Loc::Denied => "没有允许 LineFacet 使用位置".into(),
-            Loc::Unavailable => "这台电脑没有定位服务".into(),
+            Loc::Off => {
+                if cfg!(windows) {
+                    "定位服务已关闭：设置 › 隐私和安全性 › 位置，打开“定位服务”".into()
+                } else {
+                    "定位服务已关闭：请在系统设置的隐私里打开定位服务".into()
+                }
+            }
+            Loc::Denied => {
+                if cfg!(windows) {
+                    "没有允许使用位置：设置 › 隐私和安全性 › 位置，打开“允许桌面应用访问你的位置”"
+                        .into()
+                } else {
+                    "没有允许 LineFacet 使用位置：请在系统设置的隐私 › 定位服务里允许".into()
+                }
+            }
+            Loc::Unavailable => "暂时定不到位置（电脑没有定位服务，或附近没有可用的信号）".into(),
             Loc::On(f) => format!(
                 "{} {:.5}，{} {:.5} · 误差约 {} 米",
                 if f.lat < 0.0 { "南纬" } else { "北纬" },
@@ -120,6 +133,7 @@ fn quiet(cmd: &mut Command) -> &mut Command {
 }
 
 /// Parse `perm=Granted;status=Ready;lat=…;lon=…;acc=…` from the PowerShell probe.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn parse_windows(out: &str) -> Loc {
     let get = |k: &str| {
         out.split(';')
@@ -159,28 +173,185 @@ fn parse_windows(out: &str) -> Loc {
     }
 }
 
-/// Ask the system for a position once (takes up to ~20 s; run it off the UI thread).
+/// Ask the system for a position once (takes up to ~25 s; run it off the UI thread). Uses the system's own
+/// location service, the way Windows' "Find my device" does: Windows.Devices.Geolocation on Windows (Wi-Fi,
+/// GPS, IP), GeoClue2 on Linux. Either asks the user for permission the first time.
 pub fn locate() -> Loc {
-    if cfg!(windows) {
-        let script = "$ErrorActionPreference='SilentlyContinue';Add-Type -AssemblyName System.Device;\
-            $w=New-Object System.Device.Location.GeoCoordinateWatcher([System.Device.Location.GeoPositionAccuracy]::High);\
-            $null=$w.TryStart($false,[TimeSpan]::FromSeconds(15));$i=0;\
-            while($w.Status -eq 'Initializing' -and $i -lt 30){Start-Sleep -Milliseconds 500;$i++};\
-            $c=$w.Position.Location;\
-            [Console]::Out.Write(\"perm=$($w.Permission);status=$($w.Status);lat=$($c.Latitude);lon=$($c.Longitude);acc=$($c.HorizontalAccuracy)\");$w.Stop()";
-        return match quiet(Command::new("powershell.exe").args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            script,
-        ]))
-        .output()
-        {
-            Ok(o) => parse_windows(&String::from_utf8_lossy(&o.stdout)),
-            Err(_) => Loc::Unavailable,
-        };
+    #[cfg(windows)]
+    {
+        match winrt_locate() {
+            Some(l) => return l,
+            None => return powershell_locate(),
+        }
     }
-    // Linux: GeoClue's demo client prints "Latitude: 31.23°" etc. Without GeoClue there is no service.
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(l) = geoclue_locate() {
+            return l;
+        }
+        return where_am_i();
+    }
+    #[allow(unreachable_code)]
+    Loc::Unavailable
+}
+
+/// Windows.Devices.Geolocation. None when the API itself cannot be used (very old Windows).
+#[cfg(windows)]
+fn winrt_locate() -> Option<Loc> {
+    use windows::Devices::Geolocation::{
+        GeolocationAccessStatus, Geolocator, PositionAccuracy, PositionStatus,
+    };
+    use windows::Foundation::TimeSpan;
+    unsafe {
+        let _ = windows::Win32::System::WinRT::RoInitialize(
+            windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
+        );
+    }
+    // asks once; afterwards follows Settings > Privacy > Location ("let desktop apps access your location")
+    let access = Geolocator::RequestAccessAsync().ok()?.get().ok()?;
+    if access == GeolocationAccessStatus::Denied {
+        return Some(Loc::Denied);
+    }
+    let g = Geolocator::new().ok()?;
+    let _ = g.SetDesiredAccuracy(PositionAccuracy::High);
+    match g.LocationStatus() {
+        Ok(s) if s == PositionStatus::Disabled => return Some(Loc::Off),
+        Ok(s) if s == PositionStatus::NotAvailable => return Some(Loc::Unavailable),
+        _ => {}
+    }
+    // a position up to 2 minutes old is fine; wait at most 20 s for a new one (100 ns units)
+    let age = TimeSpan {
+        Duration: 120 * 10_000_000,
+    };
+    let wait = TimeSpan {
+        Duration: 20 * 10_000_000,
+    };
+    let pos = match g
+        .GetGeopositionAsyncWithAgeAndTimeout(age, wait)
+        .and_then(|op| op.get())
+    {
+        Ok(p) => p,
+        // E_ACCESSDENIED: switched off for desktop apps
+        Err(e) if e.code().0 as u32 == 0x8007_0005 => return Some(Loc::Denied),
+        Err(_) => {
+            return Some(match g.LocationStatus() {
+                Ok(s) if s == PositionStatus::Disabled => Loc::Off,
+                _ => Loc::Unavailable,
+            })
+        }
+    };
+    let c = pos.Coordinate().ok()?;
+    let p = c.Point().ok()?.Position().ok()?;
+    if p.Latitude.abs() > 90.0
+        || p.Longitude.abs() > 180.0
+        || (p.Latitude == 0.0 && p.Longitude == 0.0)
+    {
+        return Some(Loc::Unavailable);
+    }
+    Some(Loc::On(Fix {
+        lat: p.Latitude,
+        lon: p.Longitude,
+        acc: c.Accuracy().unwrap_or(5000.0).max(1.0),
+        time: crate::records::unix_now(),
+    }))
+}
+
+/// The older .NET location API through PowerShell (fallback).
+#[cfg(windows)]
+fn powershell_locate() -> Loc {
+    let script = "$ErrorActionPreference='SilentlyContinue';Add-Type -AssemblyName System.Device;\
+        $w=New-Object System.Device.Location.GeoCoordinateWatcher([System.Device.Location.GeoPositionAccuracy]::High);\
+        $null=$w.TryStart($false,[TimeSpan]::FromSeconds(15));$i=0;\
+        while($w.Status -eq 'Initializing' -and $i -lt 30){Start-Sleep -Milliseconds 500;$i++};\
+        $c=$w.Position.Location;\
+        [Console]::Out.Write(\"perm=$($w.Permission);status=$($w.Status);lat=$($c.Latitude);lon=$($c.Longitude);acc=$($c.HorizontalAccuracy)\");$w.Stop()";
+    match quiet(Command::new("powershell.exe").args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        script,
+    ]))
+    .output()
+    {
+        Ok(o) => match parse_windows(&String::from_utf8_lossy(&o.stdout)) {
+            Loc::Searching => Loc::Unavailable, // asked, but no position came: not "still looking" forever
+            l => l,
+        },
+        Err(_) => Loc::Unavailable,
+    }
+}
+
+/// GeoClue2 over the system D-Bus (GNOME, KDE, Deepin/UOS, Kylin…). The desktop's location agent asks the
+/// user the first time ("LineFacet wants to use your location"); the answer is kept by the desktop.
+/// None when there is no GeoClue service.
+#[cfg(target_os = "linux")]
+fn geoclue_locate() -> Option<Loc> {
+    use zbus::blocking::{Connection, Proxy};
+    use zbus::zvariant::OwnedObjectPath;
+    let conn = Connection::system().ok()?;
+    let manager = Proxy::new(
+        &conn,
+        "org.freedesktop.GeoClue2",
+        "/org/freedesktop/GeoClue2/Manager",
+        "org.freedesktop.GeoClue2.Manager",
+    )
+    .ok()?;
+    let path: OwnedObjectPath = manager.call("GetClient", &()).ok()?;
+    let client = Proxy::new(
+        &conn,
+        "org.freedesktop.GeoClue2",
+        path.as_str(),
+        "org.freedesktop.GeoClue2.Client",
+    )
+    .ok()?;
+    // the .desktop file name, so the desktop shows LineFacet in its permission list
+    if client.set_property("DesktopId", "linefacet").is_err() {
+        return Some(Loc::Unavailable);
+    }
+    let _ = client.set_property("RequestedAccuracyLevel", 8u32); // exact
+    if let Err(e) = client.call_method("Start", &()) {
+        let t = e.to_string().to_lowercase();
+        return Some(if t.contains("denied") || t.contains("not allowed") {
+            Loc::Denied
+        } else {
+            Loc::Off
+        });
+    }
+    let started = std::time::Instant::now();
+    let mut result = Loc::Unavailable;
+    while started.elapsed() < std::time::Duration::from_secs(25) {
+        if let Ok(loc) = client.get_property::<OwnedObjectPath>("Location") {
+            if loc.as_str() != "/" {
+                if let Ok(p) = Proxy::new(
+                    &conn,
+                    "org.freedesktop.GeoClue2",
+                    loc.as_str(),
+                    "org.freedesktop.GeoClue2.Location",
+                ) {
+                    let lat = p.get_property::<f64>("Latitude").unwrap_or(f64::NAN);
+                    let lon = p.get_property::<f64>("Longitude").unwrap_or(f64::NAN);
+                    let acc = p.get_property::<f64>("Accuracy").unwrap_or(5000.0);
+                    if lat.is_finite() && lon.is_finite() && !(lat == 0.0 && lon == 0.0) {
+                        result = Loc::On(Fix {
+                            lat,
+                            lon,
+                            acc: acc.max(1.0),
+                            time: crate::records::unix_now(),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let _ = client.call_method("Stop", &());
+    Some(result)
+}
+
+/// GeoClue's demo client, where it is installed but D-Bus cannot be used directly.
+#[cfg(target_os = "linux")]
+fn where_am_i() -> Loc {
     for p in [
         "/usr/libexec/geoclue-2.0/demos/where-am-i",
         "/usr/lib/geoclue-2.0/demos/where-am-i",
@@ -214,7 +385,7 @@ pub fn locate() -> Loc {
                 {
                     Loc::Denied
                 }
-                _ => Loc::Searching,
+                _ => Loc::Unavailable,
             };
         }
     }
@@ -228,7 +399,17 @@ pub fn open_settings() {
             quiet(Command::new("cmd").args(["/C", "start", "", "ms-settings:privacy-location"]))
                 .spawn();
     } else {
-        let _ = Command::new("xdg-open").arg("settings://privacy").spawn();
+        // GNOME / Deepin / UOS / Kylin settings; KDE; otherwise nothing we can open
+        let tries: [(&str, &[&str]); 3] = [
+            ("gnome-control-center", &["location"]),
+            ("gnome-control-center", &["privacy"]),
+            ("systemsettings", &["kcm_location"]),
+        ];
+        for (cmd, args) in tries {
+            if Command::new(cmd).args(args).spawn().is_ok() {
+                return;
+            }
+        }
     }
 }
 

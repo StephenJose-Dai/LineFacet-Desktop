@@ -34,6 +34,8 @@ pub struct Prefs {
     /// Closing the window keeps LineFacet online (minimised); the picture behind calls ("bing" / "none").
     pub keep_online: bool,
     pub backdrop: String,
+    /// The window's ✕: "ask" each time, "tray" (close the window, stay in the tray), "quit".
+    pub close_action: String,
 }
 
 impl Default for Prefs {
@@ -64,6 +66,7 @@ impl Default for Prefs {
             instance: String::new(),
             keep_online: true,
             backdrop: "bing".into(),
+            close_action: "ask".into(),
         }
     }
 }
@@ -97,6 +100,11 @@ impl Prefs {
         p.guide_version = st(&v, "guide_version", "");
         p.instance = st(&v, "instance", "");
         p.keep_online = bo(&v, "keep_online", true);
+        p.close_action = match st(&v, "close_action", "ask").as_str() {
+            "tray" => "tray".into(),
+            "quit" => "quit".into(),
+            _ => "ask".into(),
+        };
         p.backdrop = if st(&v, "backdrop", "bing") == "none" {
             "none".into()
         } else {
@@ -118,6 +126,7 @@ impl Prefs {
             "instance": self.instance,
             "keep_online": self.keep_online,
             "backdrop": self.backdrop,
+            "close_action": self.close_action,
         });
         let p = path();
         let tmp = p.with_extension("tmp");

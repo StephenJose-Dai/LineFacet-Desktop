@@ -21,6 +21,8 @@ use crate::records::{self, CallRec, Contact, Msg};
 mod chat;
 #[path = "extras.rs"]
 mod extras;
+#[path = "location.rs"]
+mod location;
 #[path = "more.rs"]
 mod more;
 #[path = "ui.rs"]
@@ -260,6 +262,10 @@ struct App {
     x: more::Extra,
     /// Attachments, voice messages and groups (chat.rs).
     c: chat::ChatX,
+    /// 发送位置 / 共享实时位置 (location.rs).
+    loc: location::LocX,
+    /// for background work started outside a frame's drawing (kept from the first frame)
+    ctx: Option<egui::Context>,
     /// The rest of the phone's features (extras.rs).
     e: extras::ExtrasX,
     // runtime
@@ -362,11 +368,13 @@ impl Default for App {
             port,
             secure: a.secure,
             record: false,
-            remember: false,
+            remember: true, // sign in by itself next time (the password is kept encrypted)
             enter_pressed: false,
             open_terms_login: false,
             x: more::Extra::default(),
             c: Default::default(),
+            loc: Default::default(),
+            ctx: None,
             e: Default::default(),
             worker: None,
             log: Vec::new(),
@@ -817,11 +825,28 @@ impl App {
 
     /// Pick a file, upload it (that is also the server audit copy), then send the SIP file message.
     fn send_file_dialog(&mut self) {
+        self.send_picked(false);
+    }
+    /// The composer's picture button: only pictures and videos in the file dialog.
+    fn send_media_dialog(&mut self) {
+        self.send_picked(true);
+    }
+    fn send_picked(&mut self, media: bool) {
         let peer = self.sms_to.clone();
         let Some(up) = self.uploader(&peer) else {
             return;
         };
-        let Some(path) = rfd::FileDialog::new().pick_file() else {
+        let mut dialog = rfd::FileDialog::new();
+        if media {
+            dialog = dialog.add_filter(
+                tr("图片和视频"),
+                &[
+                    "jpg", "jpeg", "png", "gif", "webp", "bmp", "heic", "mp4", "mov", "m4v", "3gp",
+                    "webm", "mkv",
+                ],
+            );
+        }
+        let Some(path) = dialog.pick_file() else {
             return;
         };
         let log = self.file_log.clone();
@@ -840,7 +865,11 @@ impl App {
                 }
             };
             // Shrink pictures (JPEG) and, when the system ffmpeg is available, videos too; otherwise as-is.
-            let (bytes, kind) = if crate::mediaprep::is_image(&name) {
+            // what it really is, from the content (a video with an unusual or missing extension is still a video)
+            let what = crate::sniff::file(&path)
+                .or(crate::sniff::by_name(&name))
+                .unwrap_or("file");
+            let (bytes, kind) = if what == "image" && crate::mediaprep::is_image(&name) {
                 match crate::mediaprep::image_jpeg(&path) {
                     Some(jpg) => {
                         name = crate::mediaprep::with_ext(&name, "jpg");
@@ -848,7 +877,9 @@ impl App {
                     }
                     None => (read_original(), "image"),
                 }
-            } else if crate::mediaprep::is_video(&name) {
+            } else if what == "image" {
+                (read_original(), "image")
+            } else if what == "video" {
                 let small = crate::mediaprep::video_ffmpeg(&path).and_then(|out| {
                     let d = std::fs::read(&out).ok();
                     let _ = std::fs::remove_file(&out);
@@ -862,11 +893,10 @@ impl App {
                     None => (read_original(), "video"),
                 }
             } else {
-                let lower = name.to_lowercase();
-                let audio = [".mp3", ".m4a", ".wav", ".aac", ".ogg", ".amr", ".flac"]
-                    .iter()
-                    .any(|e| lower.ends_with(e));
-                (read_original(), if audio { "audio" } else { "file" })
+                (
+                    read_original(),
+                    if what == "audio" { "audio" } else { "file" },
+                )
             };
             if let Some(b) = bytes {
                 up.run(&name, &b, kind);
@@ -1023,6 +1053,11 @@ impl App {
                     self.start_ringback();
                 }
                 Event::Connected { audio, video } => {
+                    let was_asking = std::mem::take(&mut self.x.video_asking);
+                    if !self.x.video_waiting && was_asking && video.is_none() {
+                        // no 180 came: the other side was never asked (old app, or it cannot do video now)
+                        self.note(tr("对方的软件没有弹出视频请求（对方的版本较旧或当前不能视频），继续语音通话"));
+                    }
                     if std::mem::take(&mut self.x.video_waiting) {
                         match &video {
                             None => self.note(tr("对方未同意打开视频，继续语音通话")), // m=video 0
@@ -1318,7 +1353,11 @@ impl App {
                     sent,
                     at,
                 } => self.on_group(from, body, sent, at),
-                other => self.more_event(other),
+                other => {
+                    if let Some(e) = self.location_event(other) {
+                        self.more_event(e)
+                    }
+                }
             }
         }
     }
@@ -1334,6 +1373,9 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.ctx.is_none() {
+            self.ctx = Some(ctx.clone());
+        }
         self.drain_events();
         if let Some((at, target, video)) = self.pending_conf.clone() {
             let now = std::time::Instant::now();
@@ -1384,6 +1426,7 @@ impl eframe::App for App {
             }
         }
         self.chat_frame(ctx);
+        self.location_frame(ctx);
         self.extras_frame(ctx);
 
         // Event-driven wake: poll the worker a few times a second while connected (keeps idle CPU low).

@@ -1,0 +1,10 @@
+# GitHub 下载加速源，每行一个前缀地址，会拼在完整的 GitHub 下载地址前。
+# GitHub 直连始终参与下载，不用写在这里。以 # 开头的行会被忽略。
+# 编译时写入应用，也写入每次发布的 update.json，因此旧版本用户更新时也会用到新名单。
+# 这些站点由第三方运营，随时可能失效；应用会校验每一段内容，失效的会自动跳过。
+https://gh-proxy.com
+https://ghproxy.imciel.com
+https://fastgit.cc
+https://github.ednovas.xyz
+https://tvv.tw
+https://ghfast.top

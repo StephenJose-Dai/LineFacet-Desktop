@@ -38,15 +38,21 @@ mod paths;
 #[cfg(feature = "gui")]
 mod pinyin;
 #[cfg(feature = "gui")]
+mod player;
+#[cfg(feature = "gui")]
 mod prefs;
 #[cfg(feature = "gui")]
 mod records;
+#[cfg(feature = "gui")]
+mod sniff;
 #[cfg(feature = "gui")]
 mod sync;
 #[cfg(feature = "gui")]
 mod theme;
 #[cfg(feature = "gui")]
 mod tones;
+#[cfg(feature = "gui")]
+mod tray;
 mod udp;
 #[cfg(feature = "gui")]
 mod updater;

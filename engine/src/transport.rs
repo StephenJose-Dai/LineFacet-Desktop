@@ -40,6 +40,11 @@ pub enum Event {
         /// From + Call-ID, for de-duplication across deliveries
         id: String,
     },
+    /// Live location (JSON) from an extension.
+    Location {
+        from: String,
+        body: String,
+    },
     /// A group message (JSON), see [`crate::call::Action::Group`].
     Group {
         from: String,
@@ -204,6 +209,7 @@ impl<S: PacketSink> Driver<S> {
                     sent,
                     at,
                 },
+                Action::Location { from, body } => Event::Location { from, body },
                 Action::Failed { code, rang } => Event::Failed { code, rang },
                 Action::SettingsChanged(v) => Event::SettingsChanged(v),
                 Action::BlockedCall { from, why } => Event::BlockedCall { from, why },
@@ -338,6 +344,13 @@ impl<S: PacketSink> Driver<S> {
     /// A group action to sip:groups@server; the answer comes back in [`Event::GroupAnswer`] with this id.
     pub fn group_request(&mut self, body: &str) -> String {
         let (id, a) = self.engine.group_request(body);
+        self.run(a);
+        id
+    }
+
+    /// Live location sharing; the answer comes back in [`Event::MessageResult`] with this id.
+    pub fn send_location(&mut self, target: &str, body: &str) -> String {
+        let (id, a) = self.engine.send_location(target, body);
         self.run(a);
         id
     }

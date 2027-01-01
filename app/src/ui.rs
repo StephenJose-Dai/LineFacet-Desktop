@@ -205,6 +205,10 @@ impl App {
             .get_or_insert_with(|| Rc::new(Icons::load(ctx)))
             .clone();
         th::paint_background(ctx);
+        // full screen is for video calls: leave it when the call is over
+        if !self.in_call && ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
         self.header(ctx, &icons);
         if self.gate(ctx) {
             return;
@@ -1115,6 +1119,7 @@ impl App {
                             ui.scope(|ui| self.call_row(ui, &c, true)).response
                         };
                         r.context_menu(|ui| {
+                            th::capsule_menu(ui);
                             if ui.button(tr("删除这条记录")).clicked() {
                                 remove = Some((c.at, c.peer.clone()));
                                 ui.close_menu();
@@ -1255,8 +1260,16 @@ impl App {
                                         let t = m
                                             .file
                                             .as_ref()
-                                            .map(|f| chat::kind_label(&f.1, &f.2))
-                                            .unwrap_or_else(|| m.text.clone());
+                                            .map(|f| {
+                                                chat::kind_label(
+                                                    &f.1,
+                                                    &self.kind_known(&f.0, &f.1, &f.2),
+                                                )
+                                            })
+                                            .unwrap_or_else(|| match location::parse(&m.text) {
+                                                Some(pl) => format!("{}{}", tr("[位置] "), pl.name),
+                                                None => m.text.clone(),
+                                            });
                                         if p.starts_with(crate::groups::PREFIX) && !m.me && !m.event
                                         {
                                             let who =
@@ -1335,6 +1348,7 @@ impl App {
                                     self.open_chat(&p);
                                 }
                                 resp.context_menu(|ui| {
+                                    th::capsule_menu(ui);
                                     if ui.button(tr("删除这个会话")).clicked() {
                                         forget = Some(p.clone());
                                         ui.close_menu();
@@ -1463,6 +1477,9 @@ impl App {
                     self.open_group_menu(&peer);
                 }
             }
+            if !peer.starts_with(crate::groups::PREFIX) {
+                self.live_banner(ui, &peer);
+            }
             let msgs: Vec<Msg> = self
                 .messages
                 .iter()
@@ -1472,7 +1489,7 @@ impl App {
             let now = records::unix_now();
             egui::ScrollArea::vertical()
                 .id_salt("chat")
-                .max_height((h - 220.0).max(120.0))
+                .max_height((h - 232.0 - if self.show_emoji { 196.0 } else { 0.0 }).max(120.0))
                 .stick_to_bottom(true)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -1503,7 +1520,7 @@ impl App {
                         12.5,
                         th::SECOND,
                     ));
-                    if ui.small_button("✕").on_hover_text(tr("取消回复")).clicked() {
+                    if ui.small_button("×").on_hover_text(tr("取消回复")).clicked() {
                         self.c.reply = None;
                     }
                 });
@@ -1518,89 +1535,9 @@ impl App {
             } else {
                 self.rich_enabled()
             };
-        if ext {
-            ui.horizontal(|ui| {
-                if self.ib(ui, "ic_smile", th::ACCENT, &tr("表情")).clicked() {
-                    self.show_emoji = !self.show_emoji;
-                }
-                if rich
-                    && self
-                        .ib(
-                            ui,
-                            "ic_paperclip",
-                            th::ACCENT,
-                            &tr("发送图片、录音、视频等文件"),
-                        )
-                        .clicked()
-                {
-                    self.send_file_dialog();
-                }
-                if rich
-                    && th::soft(ui, &tr("🎙 语音"), th::LIGHT, th::ACCENT)
-                        .on_hover_text(tr("录一段语音消息（最长 60 秒）"))
-                        .clicked()
-                    && self.c.voice.is_none()
-                {
-                    self.start_voice();
-                }
-            });
-            if self.show_emoji {
-                match self.x.emoji.clone() {
-                    Some(em) => {
-                        egui::ScrollArea::vertical()
-                            .id_salt("emoji")
-                            .max_height(150.0)
-                            .show(ui, |ui| {
-                                em.picker(ui, &mut self.sms_text);
-                            });
-                    }
-                    None => {
-                        ui.horizontal_wrapped(|ui| {
-                            for e in EMOJI {
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new(*e).size(18.0))
-                                            .frame(false),
-                                    )
-                                    .clicked()
-                                {
-                                    self.sms_text.push_str(e);
-                                }
-                            }
-                        });
-                    }
-                }
-                let favs: Vec<Fav> = self.favorites.clone();
-                if rich && !favs.is_empty() {
-                    ui.label(th::text(tr("收藏的表情（右键移除）"), 12.0, th::SECOND));
-                    let mut remove = None;
-                    ui.horizontal_wrapped(|ui| {
-                        for f in &favs {
-                            let resp = match self.previews.get(&f.id).cloned() {
-                                Some(t) => ui.add(
-                                    egui::ImageButton::new(egui::Image::new(
-                                        egui::load::SizedTexture::new(t.id(), Vec2::splat(52.0)),
-                                    ))
-                                    .rounding(10.0),
-                                ),
-                                None => {
-                                    self.request_preview(&f.id);
-                                    ui.button("🖼")
-                                }
-                            };
-                            if resp.clicked() {
-                                self.send_sticker(f.id.clone(), f.name.clone());
-                            }
-                            if resp.secondary_clicked() {
-                                remove = Some(f.id.clone());
-                            }
-                        }
-                    });
-                    if let Some(id) = remove {
-                        self.remove_favorite(&id);
-                    }
-                }
-            }
+        // the emoji / sticker panel opens above the box (WeChat PC): tabs 😊 and ♡
+        if ext && self.show_emoji {
+            self.emoji_panel(ui, rich);
         } else if !self.sms_to.is_empty()
             && !is_group
             && (!self.own_extension()
@@ -1627,45 +1564,246 @@ impl App {
         if self.voice_bar(ui) {
             return;
         }
-        ui.horizontal(|ui| {
-            let w = ui.available_width() - 92.0;
-            let id = ui.make_persistent_id("sms-text");
-            // Enter sends or makes a new line, as set (Shift+Enter / Ctrl+Enter do the other)
-            let send_key = self.enter_sends_now(ui, id);
-            let before = self.sms_text.chars().count();
-            let hint = if self.x.prefs.enter_sends {
-                tr("输入短信，回车发送，Shift+Enter 换行")
-            } else {
-                tr("输入短信，Ctrl+Enter 发送")
-            };
-            let r = ui.add(
-                egui::TextEdit::multiline(&mut self.sms_text)
-                    .id(id)
-                    .desired_rows(2)
-                    .desired_width(w)
-                    .hint_text(th::hint(&hint))
-                    .margin(Vec2::new(12.0, 9.0)),
-            );
-            // typing @ in a group opens the member list
-            if is_group
-                && r.changed()
-                && self.sms_text.chars().count() == before + 1
-                && self.sms_text.ends_with('@')
-            {
-                self.c.pick_mention = true;
-            }
-            if th::primary(
-                ui,
-                &tr("发送"),
-                !self.sms_to.trim().is_empty() && !self.sms_text.trim().is_empty(),
-                80.0,
-            )
-            .clicked()
-                || send_key
-            {
-                self.send_sms_now();
-            }
-        });
+        // one white box: the text on top, a row of plain icons under it, 发送 at the right (WeChat PC)
+        let icons = self.icons.clone().expect("icons load on the first frame");
+        let can_send = !self.sms_to.trim().is_empty() && !self.sms_text.trim().is_empty();
+        let mut send_now = false;
+        egui::Frame::none()
+            .fill(Color32::WHITE)
+            .rounding(14.0)
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                Color32::from_rgb(0xe3, 0xe5, 0xf2),
+            ))
+            .inner_margin(egui::Margin {
+                left: 6.0,
+                right: 10.0,
+                top: 4.0,
+                bottom: 8.0,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let id = ui.make_persistent_id("sms-text");
+                // Enter sends or makes a new line, as set (Shift+Enter / Ctrl+Enter do the other)
+                send_now |= self.enter_sends_now(ui, id);
+                let before = self.sms_text.chars().count();
+                let hint = if self.x.prefs.enter_sends {
+                    tr("输入短信，回车发送，Shift+Enter 换行")
+                } else {
+                    tr("输入短信，Ctrl+Enter 发送")
+                };
+                let r = ui.add(
+                    egui::TextEdit::multiline(&mut self.sms_text)
+                        .id(id)
+                        .frame(false)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(th::hint(&hint))
+                        .margin(Vec2::new(8.0, 6.0)),
+                );
+                // typing @ in a group opens the member list
+                if is_group
+                    && r.changed()
+                    && self.sms_text.chars().count() == before + 1
+                    && self.sms_text.ends_with('@')
+                {
+                    self.c.pick_mention = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ext {
+                        let on = self.show_emoji && self.c.emoji_tab == 0;
+                        if th::plain_icon(ui, &icons, "ic_msg_smile", 30.0)
+                            .on_hover_text(tr("表情"))
+                            .clicked()
+                        {
+                            self.c.emoji_tab = 0;
+                            self.show_emoji = !on;
+                        }
+                        if rich {
+                            let on = self.show_emoji && self.c.emoji_tab == 1;
+                            if th::plain_icon(ui, &icons, "ic_msg_heart", 30.0)
+                                .on_hover_text(tr("收藏的表情"))
+                                .clicked()
+                            {
+                                self.c.emoji_tab = 1;
+                                self.show_emoji = !on;
+                            }
+                            if th::plain_icon(ui, &icons, "ic_msg_image", 30.0)
+                                .on_hover_text(tr("发送图片或视频"))
+                                .clicked()
+                            {
+                                self.send_media_dialog();
+                            }
+                            if th::plain_icon(ui, &icons, "ic_msg_file", 30.0)
+                                .on_hover_text(tr("发送文件"))
+                                .clicked()
+                            {
+                                self.send_file_dialog();
+                            }
+                        }
+                        let r = th::plain_icon(ui, &icons, "ic_msg_location", 30.0)
+                            .on_hover_text(tr("位置"));
+                        if r.clicked() {
+                            let to = self.sms_to.clone();
+                            self.location_menu(&to, r.rect.left_top());
+                        }
+                        if rich
+                            && th::plain_icon(ui, &icons, "ic_msg_mic", 30.0)
+                                .on_hover_text(tr("录一段语音消息（最长 60 秒）"))
+                                .clicked()
+                            && self.c.voice.is_none()
+                        {
+                            self.start_voice();
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (fill, fg) = if can_send {
+                            (th::GREEN, Color32::WHITE)
+                        } else {
+                            (Color32::from_rgb(0xf1, 0xf2, 0xf6), th::SECOND)
+                        };
+                        let b = ui.add_enabled(
+                            can_send,
+                            egui::Button::new(th::text(tr("发送"), 14.0, fg))
+                                .fill(fill)
+                                .rounding(8.0)
+                                .min_size(Vec2::new(76.0, 32.0)),
+                        );
+                        if b.clicked() {
+                            send_now = true;
+                        }
+                    });
+                });
+            });
+        if send_now {
+            self.send_sms_now();
+        }
+    }
+
+    /// 😊 emoji and ♡ favourite stickers, as tabs above the composer.
+    fn emoji_panel(&mut self, ui: &mut egui::Ui, rich: bool) {
+        egui::Frame::none()
+            .fill(Color32::WHITE)
+            .rounding(14.0)
+            .stroke(egui::Stroke::new(
+                1.0_f32,
+                Color32::from_rgb(0xe3, 0xe5, 0xf2),
+            ))
+            .inner_margin(egui::Margin::same(8.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if self.c.emoji_tab == 1 && rich {
+                    let favs: Vec<Fav> = self.favorites.clone();
+                    if favs.is_empty() {
+                        ui.label(th::text(
+                            tr("还没有收藏的表情：在图片上右键，选“收藏为表情”"),
+                            12.5,
+                            th::SECOND,
+                        ));
+                    } else {
+                        let mut remove = None;
+                        egui::ScrollArea::vertical()
+                            .id_salt("favs")
+                            .max_height(140.0)
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for f in &favs {
+                                        let resp = match self.previews.get(&f.id).cloned() {
+                                            Some(t) => ui.add(
+                                                egui::ImageButton::new(egui::Image::new(
+                                                    egui::load::SizedTexture::new(
+                                                        t.id(),
+                                                        Vec2::splat(56.0),
+                                                    ),
+                                                ))
+                                                .frame(false)
+                                                .rounding(10.0),
+                                            ),
+                                            None => {
+                                                self.request_preview(&f.id);
+                                                ui.add_sized(
+                                                    [56.0, 56.0],
+                                                    egui::Button::new("🖼").frame(false),
+                                                )
+                                            }
+                                        };
+                                        if resp.clicked() {
+                                            self.send_sticker(f.id.clone(), f.name.clone());
+                                        }
+                                        resp.context_menu(|ui| {
+                                            th::capsule_menu(ui);
+                                            if th::danger_button(ui, &tr("移除")).clicked() {
+                                                remove = Some(f.id.clone());
+                                                ui.close_menu();
+                                            }
+                                        });
+                                    }
+                                });
+                            });
+                        if let Some(id) = remove {
+                            self.remove_favorite(&id);
+                        }
+                    }
+                } else {
+                    match self.x.emoji.clone() {
+                        Some(em) => {
+                            egui::ScrollArea::vertical()
+                                .id_salt("emoji")
+                                .max_height(140.0)
+                                .show(ui, |ui| {
+                                    em.picker(ui, &mut self.sms_text);
+                                });
+                        }
+                        None => {
+                            ui.horizontal_wrapped(|ui| {
+                                for e in EMOJI {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new(*e).size(18.0))
+                                                .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.sms_text.push_str(e);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+                // the tabs, at the bottom like WeChat
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let icons = self.icons.clone().expect("icons");
+                    for (i, icon, tip) in [
+                        (0u8, "ic_msg_smile", tr("表情")),
+                        (1u8, "ic_msg_heart", tr("收藏的表情")),
+                    ] {
+                        if i == 1 && !rich {
+                            continue;
+                        }
+                        let (rect, r) =
+                            ui.allocate_exact_size(Vec2::new(44.0, 30.0), egui::Sense::click());
+                        if self.c.emoji_tab == i {
+                            ui.painter().rect_filled(rect, 15.0, th::LIGHT);
+                        }
+                        icons.paint(
+                            ui,
+                            icon,
+                            egui::Rect::from_center_size(rect.center(), Vec2::splat(20.0)),
+                            if self.c.emoji_tab == i {
+                                th::ACCENT
+                            } else {
+                                th::SECOND
+                            },
+                        );
+                        if r.on_hover_text(tip).clicked() {
+                            self.c.emoji_tab = i;
+                        }
+                    }
+                });
+            });
     }
 
     fn bubble(&mut self, ui: &mut egui::Ui, m: &Msg, now: u64) {
@@ -1719,12 +1857,47 @@ impl App {
             } else {
                 (th::FIELD, th::INK)
             };
-            let is_media = m
-                .file
-                .as_ref()
-                .map(|f| f.2 == "image" || f.2 == "video")
-                .unwrap_or(false);
-            if is_media {
+            let media_k = m.file.as_ref().map(|f| self.kind_of(&f.0, &f.1, &f.2, f.3));
+            let is_media = matches!(media_k.as_deref(), Some("image") | Some("video"));
+            let place = if m.file.is_none() && !m.recalled && m.reply.is_empty() {
+                location::parse(&m.text)
+            } else {
+                None
+            };
+            if let Some(p) = place {
+                // a sent location: a card with a small map instead of the text and the link
+                let r = self.place_card(ui, &p);
+                if r.clicked() {
+                    self.open_place(ui.ctx(), &p);
+                }
+                let (peer, at, me) = (m.peer.clone(), m.at, m.me);
+                r.context_menu(|ui| {
+                    th::capsule_menu(ui);
+                    if ui.button(tr("在地图中打开")).clicked() {
+                        self.open_place(ui.ctx(), &p);
+                        ui.close_menu();
+                    }
+                    if ui.button(tr("复制坐标")).clicked() {
+                        ui.ctx().copy_text(location::coords(p.lat, p.lon));
+                        ui.close_menu();
+                    }
+                    if th::danger_button(ui, &tr("删除")).clicked() {
+                        self.messages.retain(|x| {
+                            !(x.peer == peer
+                                && x.at == at
+                                && x.me == me
+                                && location::parse(&x.text).is_some())
+                        });
+                        self.messages_dirty = true;
+                        ui.close_menu();
+                    }
+                });
+                ui.label(th::text(
+                    records::when(m.at, now, &tr("昨天")),
+                    10.5,
+                    th::SECOND,
+                ));
+            } else if is_media {
                 // pictures and videos as themselves, no bubble and no file name
                 self.attachment(ui, m);
                 ui.label(th::text(
@@ -1797,6 +1970,7 @@ impl App {
                         .response
                         .interact(egui::Sense::click())
                         .context_menu(|ui| {
+                            th::capsule_menu(ui);
                             if group {
                                 self.group_msg_menu(ui, m);
                             }
@@ -2159,7 +2333,7 @@ impl App {
                         .margin(Vec2::new(12.0, 8.0))
                         .desired_width(ui.available_width() - 44.0),
                 );
-                if ui.button("✕").on_hover_text(tr("移除这个号码")).clicked() {
+                if ui.button("×").on_hover_text(tr("移除这个号码")).clicked() {
                     remove = Some(i);
                 }
             });
@@ -2295,7 +2469,25 @@ impl App {
                 ui.set_width(ui.available_width());
                 th::title(ui, tr("本机信息"));
                 self.device_card(ui);
-                ui.label(th::text(crate::i18n::tr_dyn(&self.x.loc.text()), 12.5, th::SECOND));
+                ui.horizontal(|ui| {
+                    ui.label(th::text(tr("位置"), 12.5, th::INK));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // not allowed / switched off: straight to the system's location settings
+                        if matches!(self.x.loc, crate::device::Loc::Denied | crate::device::Loc::Off)
+                            && th::soft(ui, &tr("打开定位设置"), th::LIGHT, th::ACCENT).clicked()
+                        {
+                            crate::device::open_settings();
+                        }
+                        if !matches!(self.x.loc, crate::device::Loc::Searching)
+                            && !matches!(self.x.loc, crate::device::Loc::On(_))
+                            && th::soft(ui, &tr("重新定位"), th::LIGHT, th::ACCENT).clicked()
+                        {
+                            self.x.loc = crate::device::Loc::Searching;
+                            self.relocate();
+                        }
+                        ui.label(th::text(crate::i18n::tr_dyn(&self.x.loc.text()), 12.5, th::SECOND));
+                    });
+                });
                 ui.horizontal(|ui| {
                     if th::soft(ui, &tr("使用条款与隐私说明"), th::LIGHT, th::ACCENT).clicked() {
                         self.open_terms();
@@ -2380,6 +2572,69 @@ impl App {
             // video shows while either side sends a picture; each side decides only about its own camera
             let video_on = self.in_call && (self.video.is_some() || self.remote_tex.is_some());
             let remote_pic = self.remote_tex.clone().filter(|_| self.x.video_recv);
+            if video_on {
+                // the picture over the whole window, same shape: filled (edges cut off) unless that would
+                // cut off more than a quarter of it; double click switches between filled and whole
+                ui.painter().rect_filled(full, 0.0, Color32::from_rgb(0x0b, 0x0d, 0x18));
+                let fit_id = egui::Id::new("call-video-whole");
+                let whole_wanted: Option<bool> = ctx.data(|d| d.get_temp(fit_id));
+                match &remote_pic {
+                    Some(t) => {
+                        let s = t.size_vec2();
+                        let cover = (full.width() / s.x).max(full.height() / s.y);
+                        let fit = (full.width() / s.x).min(full.height() / s.y);
+                        let whole = conf.is_some() || whole_wanted.unwrap_or(fit / cover < 0.75);
+                        if whole {
+                            let img = egui::Rect::from_center_size(full.center(), s * fit);
+                            ui.painter().image(t.id(), img, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                        } else {
+                            let shown = Vec2::new(full.width() / (s.x * cover), full.height() / (s.y * cover));
+                            let uv = egui::Rect::from_center_size(egui::pos2(0.5, 0.5), shown);
+                            ui.painter().image(t.id(), full, uv, Color32::WHITE);
+                        }
+                    }
+                    None => {
+                        ui.painter().text(
+                            full.center(),
+                            egui::Align2::CENTER_CENTER,
+                            if self.x.video_recv { tr("正在等待对方画面…") } else { tr("对方没有打开视频") },
+                            egui::FontId::proportional(16.0),
+                            soft_white,
+                        );
+                    }
+                }
+                let dbl = ui.interact(full, egui::Id::new("call-video-area"), egui::Sense::click());
+                if let Some(t) = remote_pic.as_ref().filter(|_| dbl.double_clicked()) {
+                    let s = t.size_vec2();
+                    let cover = (full.width() / s.x).max(full.height() / s.y);
+                    let fit = (full.width() / s.x).min(full.height() / s.y);
+                    let now_whole = whole_wanted.unwrap_or(fit / cover < 0.75);
+                    ctx.data_mut(|d| d.insert_temp(fit_id, !now_whole));
+                }
+                // shades so the name and the buttons stay readable over any picture
+                th::gradient(ui.painter(), egui::Rect::from_min_max(full.min, egui::pos2(full.max.x, full.min.y + 110.0)), 0.0, Color32::from_black_alpha(120), Color32::TRANSPARENT, Dir::Vertical);
+                th::gradient(ui.painter(), egui::Rect::from_min_max(egui::pos2(full.min.x, full.max.y - 170.0), full.max), 0.0, Color32::TRANSPARENT, Color32::from_black_alpha(150), Dir::Vertical);
+                if conf.is_none() && self.x.video_send {
+                    if let Some(l) = &self.local_tex {
+                        let ls = l.size_vec2();
+                        let lk = 200.0 / ls.x.max(1.0);
+                        let r = egui::Rect::from_min_size(egui::pos2(full.max.x - ls.x * lk - 18.0, full.min.y + 18.0), ls * lk);
+                        ui.painter().image(l.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                        ui.painter().rect_stroke(r, 10.0, egui::Stroke::new(2.0_f32, Color32::from_white_alpha(180)));
+                    }
+                }
+            }
+            if video_on {
+                // the window itself full screen (F11 or this button; Esc leaves)
+                let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                let b = egui::Rect::from_min_size(full.min + Vec2::new(18.0, 18.0), Vec2::new(86.0, 32.0));
+                let r = ui.put(b, egui::Button::new(th::text(if fs { tr("退出全屏") } else { tr("全屏") }, 13.0, white)).fill(Color32::from_black_alpha(90)).rounding(16.0));
+                let key = ctx.input(|i| i.key_pressed(egui::Key::F11));
+                let esc = fs && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                if r.on_hover_text(tr("F11 切换全屏，双击画面切换铺满 / 完整")).clicked() || key || esc {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+                }
+            }
             let mut inner = full.shrink2(Vec2::new(28.0, 22.0));
             // members on the right during a conference
             if conf.is_some() && self.in_call && inner.width() > 760.0 {
@@ -2392,38 +2647,6 @@ impl App {
                     if video_on {
                         ui.label(th::strong(&name, 20.0, white));
                         ui.label(th::text(&line, 13.0, soft_white));
-                        let room = Vec2::new(ui.available_width(), (ui.available_height() - 120.0).max(160.0));
-                        {
-                            let (rect, _) = ui.allocate_exact_size(room, egui::Sense::hover());
-                            ui.painter().rect_filled(rect, 18.0, Color32::from_black_alpha(90));
-                            match &remote_pic {
-                                Some(t) => {
-                                    let s = t.size_vec2();
-                                    let k = (room.x / s.x).min(room.y / s.y); // whole picture, never cropped
-                                    let img = egui::Rect::from_center_size(rect.center(), s * k);
-                                    ui.painter().image(t.id(), img, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-                                }
-                                None => {
-                                    // the other side did not open its camera (declined or closed it)
-                                    ui.painter().text(
-                                        rect.center(),
-                                        egui::Align2::CENTER_CENTER,
-                                        if self.x.video_recv { tr("正在等待对方画面…") } else { tr("对方没有打开视频") },
-                                        egui::FontId::proportional(16.0),
-                                        soft_white,
-                                    );
-                                }
-                            }
-                            if conf.is_none() && self.x.video_send {
-                                if let Some(l) = &self.local_tex {
-                                    let ls = l.size_vec2();
-                                    let lk = 180.0 / ls.x.max(1.0);
-                                    let r = egui::Rect::from_min_size(egui::pos2(rect.max.x - ls.x * lk - 14.0, rect.min.y + 14.0), ls * lk);
-                                    ui.painter().image(l.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-                                    ui.painter().rect_stroke(r, 10.0, egui::Stroke::new(2.0_f32, Color32::from_white_alpha(180)));
-                                }
-                            }
-                        }
                     } else {
                         ui.add_space((ui.available_height() * 0.12).min(80.0));
                         self.face(ui, &peer, &name, 112.0);
@@ -2562,6 +2785,7 @@ impl App {
             }
             5 => {
                 self.x.video_retry = None;
+                self.x.video_asking = true;
                 self.send(Command::AddVideo { video: 40002 });
             }
             30 => self.send(Command::CancelVideo),

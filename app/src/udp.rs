@@ -40,6 +40,12 @@ pub enum Command {
         /// a voice message: `{"id":…,"voice":true}`
         voice: bool,
     },
+    /// Live location sharing (`{"v":1,"op":…}`) to an extension; the answer comes back with `tag`.
+    Location {
+        target: String,
+        body: String,
+        tag: String,
+    },
     /// A group action (`{"op":…}`) to sip:groups@server; the answer comes back as `Event::GroupAnswer` with `tag`.
     Group {
         body: String,
@@ -225,6 +231,10 @@ pub fn spawn(
                         voice,
                     } => {
                         let mid = d.send_file(&target, &id, voice);
+                        tags.insert(mid, tag);
+                    }
+                    Command::Location { target, body, tag } => {
+                        let mid = d.send_location(&target, &body);
                         tags.insert(mid, tag);
                     }
                     Command::Group { body, tag } => {

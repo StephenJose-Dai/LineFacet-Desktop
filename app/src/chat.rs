@@ -19,6 +19,12 @@ pub enum Then {
     View,
     Play,
     Open(String),
+    /// play inside the app (the file's real name)
+    Video(String),
+    /// only look at what the file is (background, no note)
+    Sniff,
+    /// look at what it is, then open it the right way (the file's real name)
+    Auto(String),
     SaveAs(String),
     Download(String),
 }
@@ -106,7 +112,35 @@ pub struct ChatX {
     /// 转发给分机: the attachment and the number being typed
     pub forward: Option<(Msg, String)>,
     pub loaded: bool,
+    /// the in-app video player, and the message whose video is being fetched for it
+    pub player: Option<crate::player::Player>,
+    pub video_msg: Option<Msg>,
+    /// the message of the picture in the viewer (right-click / hold there opens its menu)
+    pub viewing: Option<Msg>,
+    /// emoji panel tab: 0 emoji, 1 favourite stickers
+    pub emoji_tab: u8,
+    /// what each attachment turned out to be, from its content (file id → video / audio / image / file)
+    pub kinds: HashMap<String, String>,
+    pub probing: HashSet<String>,
 }
+
+/// What an attachment is from what the message says (server kind, name): used until the file itself has
+/// been looked at (`App::kind_of`). Many video and audio formats, not only MP4; a voice message stays voice.
+pub fn media_kind(name: &str, kind: &str) -> String {
+    if voice_seconds(name).is_some() {
+        return "audio".into();
+    }
+    if kind == "video" || kind == "image" {
+        return kind.into();
+    }
+    match crate::sniff::by_name(name) {
+        Some(k) => k.into(),
+        None => kind.to_string(),
+    }
+}
+
+/// Fetch small files in the background to see what they are, when the name cannot tell.
+const PROBE_MAX: u64 = 50 << 20;
 
 const VOICE_MAX: u64 = 60;
 
@@ -253,6 +287,7 @@ impl App {
             }
         }
         self.viewer_ui(ctx);
+        self.player_ui(ctx);
         self.attachment_menu(ctx);
         self.group_dialog(ctx);
         self.mention_picker(ctx);
@@ -267,14 +302,19 @@ impl App {
             self.then(ctx, id, then);
             return;
         }
+        let quiet = matches!(then, Then::Sniff);
         let Some(base) = self.file_base.clone() else {
-            self.note(tr("当前账户暂不支持文件短信"));
+            if !quiet {
+                self.note(tr("当前账户暂不支持文件短信"));
+            }
             return;
         };
         if !self.c.fetching.insert(id.to_string()) {
             return;
         }
-        self.note(tr("正在加载…"));
+        if !quiet {
+            self.note(tr("正在加载…"));
+        }
         let (user, pass, id2) = (self.user.clone(), self.pass.clone(), id.to_string());
         let slot = self.c.fetched.clone();
         let log = self.file_log.clone();
@@ -296,11 +336,74 @@ impl App {
         });
     }
 
+    /// What the attachment is: from its content once it is here (remembered), else from the message; when the
+    /// name cannot settle it, a small file is fetched in the background and the bubble changes by itself.
+    pub(super) fn kind_of(&mut self, id: &str, name: &str, kind: &str, size: u64) -> String {
+        if voice_seconds(name).is_some() {
+            return "audio".into();
+        }
+        if let Some(k) = self.c.kinds.get(id) {
+            return k.clone();
+        }
+        if let Some(p) = local_file(id) {
+            let k = crate::sniff::file(&p).unwrap_or("file").to_string();
+            self.c.kinds.insert(id.to_string(), k.clone());
+            return k;
+        }
+        let meta = media_kind(name, kind);
+        let unsure = meta != "video"
+            && meta != "image"
+            && (crate::sniff::by_name(name).is_none() || crate::sniff::ambiguous(name));
+        if unsure
+            && valid_id(id)
+            && size > 0
+            && size <= PROBE_MAX
+            && self.c.probing.insert(id.to_string())
+        {
+            if let Some(ctx) = self.ctx.clone() {
+                self.fetch(&ctx, id, Then::Sniff);
+            }
+        }
+        meta
+    }
+
+    /// The same without looking at anything new (for lists drawn while `self` is borrowed).
+    pub(super) fn kind_known(&self, id: &str, name: &str, kind: &str) -> String {
+        if voice_seconds(name).is_some() {
+            return "audio".into();
+        }
+        self.c
+            .kinds
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| media_kind(name, kind))
+    }
+
     fn then(&mut self, ctx: &egui::Context, id: &str, then: Then) {
         let Some(path) = local_file(id) else {
             return;
         };
+        let sniffed = crate::sniff::file(&path).unwrap_or("file").to_string();
+        self.c.kinds.insert(id.to_string(), sniffed.clone());
+        // an audio message that is really a video: play the picture too
+        let then = match then {
+            Then::Play if sniffed == "video" => Then::Video(
+                self.messages
+                    .iter()
+                    .find_map(|m| m.file.as_ref().filter(|f| f.0 == id).map(|f| f.1.clone()))
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| format!("{id}.mp4")),
+            ),
+            Then::Auto(name) => match sniffed.as_str() {
+                "video" => Then::Video(name),
+                "image" => Then::View,
+                "audio" => Then::Play,
+                _ => Then::Open(name),
+            },
+            other => other,
+        };
         match then {
+            Then::Sniff | Then::Auto(_) => {}
             Then::View => {
                 let slot = self.c.viewer_slot.clone();
                 let ctx = ctx.clone();
@@ -322,7 +425,25 @@ impl App {
                     .and_then(|p| crate::tones::Clip::start(self.audio_out.as_deref(), Arc::new(p)))
                 {
                     Some(clip) => self.c.playing = Some((id.to_string(), clip)),
-                    None => self.note(tr("无法播放这条语音")),
+                    None => {
+                        // a sound format the app cannot decode: the system's player
+                        let dir = crate::paths::data_dir().join("open");
+                        let _ = std::fs::create_dir_all(&dir);
+                        let name = self
+                            .messages
+                            .iter()
+                            .find_map(|m| {
+                                m.file.as_ref().filter(|f| f.0 == id).map(|f| f.1.clone())
+                            })
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or_else(|| format!("{id}.audio"));
+                        let to = dir.join(safe_name(&name));
+                        if std::fs::copy(&path, &to).is_ok() {
+                            super::ui::open_folder(ctx, &to);
+                        } else {
+                            self.note(tr("无法播放这条语音"));
+                        }
+                    }
                 }
             }
             Then::Open(name) => {
@@ -334,6 +455,26 @@ impl App {
                 let _ = std::fs::create_dir_all(&dir);
                 let to = dir.join(safe_name(&name));
                 if std::fs::copy(&path, &to).is_ok() {
+                    super::ui::open_folder(ctx, &to);
+                }
+            }
+            Then::Video(name) => {
+                if name.is_empty() {
+                    return;
+                }
+                let dir = crate::paths::data_dir().join("open");
+                let _ = std::fs::create_dir_all(&dir);
+                let to = dir.join(safe_name(&name));
+                if std::fs::copy(&path, &to).is_err() {
+                    return;
+                }
+                if sniffed == "video" || crate::player::Player::can_play(&name) {
+                    let mut p =
+                        crate::player::Player::start(&to, &name, self.audio_out.clone(), ctx);
+                    p.msg = self.c.video_msg.take();
+                    self.c.playing = None;
+                    self.c.player = Some(p);
+                } else {
                     super::ui::open_folder(ctx, &to);
                 }
             }
@@ -368,9 +509,11 @@ impl App {
                 let slot = self.preview_slot.clone();
                 let id2 = id.to_string();
                 std::thread::spawn(move || {
+                    // a picture, or the first picture of a video
                     if let Some(img) = std::fs::read(&p)
                         .ok()
                         .and_then(|b| crate::mediaprep::decode_rgba_max(&b, 480))
+                        .or_else(|| crate::player::first_frame(&p, 480))
                     {
                         slot.lock().unwrap().push((id2, img));
                     }
@@ -387,6 +530,7 @@ impl App {
         let Some((id, name, kind, size)) = m.file.clone() else {
             return false;
         };
+        let kind = self.kind_of(&id, &name, &kind, size);
         let key = format!("{}{}", id, m.at);
         let fg = if m.me { Color32::WHITE } else { th::INK };
         let resp = if let Some(secs) =
@@ -464,8 +608,10 @@ impl App {
             }
             if r.clicked() {
                 if kind == "video" {
-                    self.fetch(ui.ctx(), &id, Then::Open(name.clone()));
+                    self.c.video_msg = Some(m.clone());
+                    self.fetch(ui.ctx(), &id, Then::Video(file_name(&name, &kind, &id)));
                 } else {
+                    self.c.viewing = Some(m.clone());
                     self.fetch(ui.ctx(), &id, Then::View);
                 }
             }
@@ -490,9 +636,12 @@ impl App {
                     .sense(egui::Sense::click_and_drag()),
             );
             if r.clicked() {
-                self.c.menu = Some((m.clone(), r.rect.left_bottom()));
+                // whatever it is (video, sound, picture in any format), open it the right way
+                self.c.video_msg = Some(m.clone());
+                self.c.viewing = Some(m.clone());
+                self.fetch(ui.ctx(), &id, Then::Auto(file_name(&name, &kind, &id)));
             }
-            r
+            r.on_hover_text(tr("点一下打开，右键或长按有更多操作"))
         };
         // right click, or hold the button down for half a second: the menu
         if resp.secondary_clicked() {
@@ -534,13 +683,14 @@ impl App {
             self.c.menu = None;
             return;
         };
+        let kind = self.kind_of(&id, &name, &kind, size);
         let mut close = false;
         let area = egui::Area::new(egui::Id::new("attach-menu"))
-            .order(egui::Order::Foreground)
+            .order(egui::Order::Tooltip)
             .fixed_pos(at)
+            .constrain(true)
             .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_min_width(150.0);
+                th::menu_card(ui, |ui| {
                     if m.peer.starts_with(groups::PREFIX) && self.group_msg_menu(ui, &m) {
                         close = true;
                     }
@@ -570,7 +720,9 @@ impl App {
                         && voice_seconds(&name).is_none()
                         && ui.button(tr("打开")).clicked()
                     {
-                        self.fetch(ctx, &id, Then::Open(file_name(&name, &kind, &id)));
+                        self.c.video_msg = Some(m.clone());
+                        self.c.viewing = Some(m.clone());
+                        self.fetch(ctx, &id, Then::Auto(file_name(&name, &kind, &id)));
                         close = true;
                     }
                     if valid_id(&id) && m.state == 0 && ui.button(tr("转发给分机…")).clicked()
@@ -578,8 +730,8 @@ impl App {
                         self.c.forward = Some((m.clone(), String::new()));
                         close = true;
                     }
-                    ui.separator();
-                    if ui.button(tr("删除")).clicked() {
+                    ui.add_space(4.0);
+                    if th::danger_button(ui, &tr("删除")).clicked() {
                         self.messages
                             .retain(|x| !(x.at == m.at && x.file == m.file && x.peer == m.peer));
                         self.messages_dirty = true;
@@ -599,12 +751,31 @@ impl App {
         }
     }
 
+    fn player_ui(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.c.player.as_mut() else {
+            return;
+        };
+        let (close, system, menu) = p.ui(ctx);
+        if let (Some(at), Some(m)) = (menu, p.msg.clone()) {
+            self.c.menu = Some((m, at));
+        }
+        if system {
+            let path = p.path.clone();
+            super::ui::open_folder(ctx, &path);
+        }
+        if close || system {
+            self.c.player = None;
+        }
+    }
+
     fn viewer_ui(&mut self, ctx: &egui::Context) {
         let Some(v) = self.c.viewer.as_mut() else {
             return;
         };
         let screen = ctx.screen_rect();
-        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.c.menu.is_none();
+        let mut menu_at = None;
+        let viewing = self.c.viewing.clone();
         egui::Area::new(egui::Id::new("viewer"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen.min)
@@ -621,8 +792,14 @@ impl App {
                         v.zoom = (v.zoom * (1.0 + scroll / 300.0)).clamp(1.0, 8.0);
                     }
                 }
-                if r.dragged() {
+                if r.dragged() && !r.long_touched() {
                     v.pan += r.drag_delta();
+                }
+                // right click, or hold the picture: the same menu as on the message
+                if r.secondary_clicked() || r.long_touched() {
+                    if let Some(m) = viewing.clone() {
+                        menu_at = Some((m, r.interact_pointer_pos().unwrap_or(rect.center())));
+                    }
                 }
                 if r.double_clicked() {
                     v.zoom = if v.zoom > 1.5 { 1.0 } else { 2.5 };
@@ -641,13 +818,16 @@ impl App {
                 ui.painter().text(
                     rect.center_bottom() - Vec2::new(0.0, 24.0),
                     Align2::CENTER_CENTER,
-                    tr("滚轮缩放 · 拖动移动 · 双击放大 · 点一下或按 Esc 关闭"),
+                    tr("滚轮缩放 · 拖动移动 · 双击放大 · 右键或长按有更多操作 · 点一下或按 Esc 关闭"),
                     egui::FontId::proportional(13.0),
                     Color32::from_white_alpha(170),
                 );
             });
-        if close {
+        if let Some(m) = menu_at {
+            self.c.menu = Some(m);
+        } else if close && self.c.menu.is_none() {
             self.c.viewer = None;
+            self.c.viewing = None;
         }
     }
 

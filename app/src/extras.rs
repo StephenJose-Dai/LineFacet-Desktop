@@ -14,6 +14,12 @@ use std::time::Instant;
 
 #[derive(Default)]
 pub struct ExtrasX {
+    /// the tray icon (closing the window keeps LineFacet running there)
+    pub tray: Option<crate::tray::Tray>,
+    /// the ✕ question is open: (remember the choice)
+    pub close_ask: Option<bool>,
+    /// the window is closed to the tray
+    pub in_tray: bool,
     faces: RefCell<HashMap<String, Option<egui::TextureHandle>>>,
     /// Which list is in "choose" mode (0 calls, 1 messages, 2 contacts) and what is chosen.
     pub managing: Option<u8>,
@@ -352,6 +358,142 @@ impl App {
     }
 
     /// Every frame: merge prompt, folded call bar, first-frame minimise, window close.
+    /// Close the window; LineFacet stays online in the tray. Windows hides the window (no taskbar button);
+    /// on Linux it is minimised, because the desktop may not show a tray icon at all.
+    pub(super) fn to_tray(&mut self, ctx: &egui::Context) {
+        self.e.in_tray = true;
+        #[cfg(windows)]
+        {
+            let _ = ctx;
+            crate::tray::hide_window(&format!("LineFacet {}", env!("CARGO_PKG_VERSION")));
+        }
+        #[cfg(not(windows))]
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        self.note(tr("LineFacet 在托盘里保持在线，来电和短信照常提醒"));
+    }
+
+    /// Quit LineFacet completely (signs out first, like 更多 › 退出).
+    pub(super) fn quit_app(&mut self, ctx: &egui::Context) {
+        self.x.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
+    fn show_again(&mut self, ctx: &egui::Context) {
+        self.e.in_tray = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn tray_action(&mut self, ctx: &egui::Context, a: crate::tray::Action) {
+        use crate::tray::Action;
+        match a {
+            Action::Quit => {
+                self.show_again(ctx);
+                self.quit_app(ctx);
+            }
+            other => {
+                self.show_again(ctx);
+                if self.screen == Screen::Ready {
+                    match other {
+                        Action::Dial => self.page = Page::Dial,
+                        Action::Messages => self.page = Page::Sms,
+                        Action::Contacts => self.page = Page::Contacts,
+                        Action::Settings => self.page = Page::Settings,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// The ✕ question: 退出软件 or 关闭窗口 (stay in the tray), with "remember my choice".
+    fn close_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut remember) = self.e.close_ask else {
+            return;
+        };
+        let mut choice: Option<&str> = None;
+        let mut open = true;
+        // dim the window behind the question
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("close-ask-dim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (r, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter()
+                    .rect_filled(r, 0.0, Color32::from_black_alpha(90));
+            });
+        egui::Area::new(egui::Id::new("close-ask-card"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(Color32::WHITE)
+                    .rounding(20.0)
+                    .shadow(egui::epaint::Shadow {
+                        offset: egui::vec2(0.0, 8.0),
+                        blur: 28.0,
+                        spread: 0.0,
+                        color: Color32::from_black_alpha(70),
+                    })
+                    .inner_margin(egui::Margin::same(22.0))
+                    .show(ui, |ui| {
+                        ui.set_width(320.0);
+                        ui.label(th::strong(tr("关闭 LineFacet"), 18.0, th::INK));
+                        ui.add_space(6.0);
+                        ui.label(th::text(
+                            tr("关闭窗口后，LineFacet 仍在托盘里保持在线，来电和短信照常提醒；退出软件后就收不到了。"),
+                            13.0,
+                            th::SECOND,
+                        ));
+                        ui.add_space(14.0);
+                        let w = ui.available_width();
+                        if ui
+                            .add_sized([w, 40.0], egui::Button::new(th::text(tr("关闭窗口（托盘保持在线）"), 14.5, Color32::WHITE)).fill(th::ACCENT).rounding(20.0))
+                            .clicked()
+                        {
+                            choice = Some("tray");
+                        }
+                        ui.add_space(8.0);
+                        if ui
+                            .add_sized([w, 40.0], egui::Button::new(th::text(tr("退出软件"), 14.5, th::RED)).fill(Color32::from_rgb(0xff, 0xec, 0xee)).rounding(20.0))
+                            .clicked()
+                        {
+                            choice = Some("quit");
+                        }
+                        ui.add_space(8.0);
+                        if ui
+                            .add_sized([w, 36.0], egui::Button::new(th::text(tr("取消"), 14.0, th::SECOND)).fill(Color32::from_rgb(0xf1, 0xf2, 0xfa)).rounding(18.0))
+                            .clicked()
+                        {
+                            open = false;
+                        }
+                        ui.add_space(10.0);
+                        ui.checkbox(&mut remember, tr("记住我的选择（可在 设置 › 后台运行 里更改）"));
+                    });
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            open = false;
+        }
+        match choice {
+            Some(c) => {
+                self.e.close_ask = None;
+                if remember {
+                    self.x.prefs.close_action = c.into();
+                    self.x.prefs.save();
+                }
+                if c == "quit" {
+                    self.quit_app(ctx);
+                } else {
+                    self.to_tray(ctx);
+                }
+            }
+            None if !open => self.e.close_ask = None,
+            None => self.e.close_ask = Some(remember),
+        }
+    }
+
     pub(super) fn extras_frame(&mut self, ctx: &egui::Context) {
         if !self.e.start_hidden_done {
             self.e.start_hidden_done = true;
@@ -359,16 +501,28 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
         }
-        // closing the window keeps LineFacet online (minimised) when that is set
-        if ctx.input(|i| i.viewport().close_requested())
-            && self.x.prefs.keep_online
-            && self.screen == Screen::Ready
-            && !self.x.quitting
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-            self.note(tr("LineFacet 在后台保持在线，来电和短信照常提醒"));
+        let title = format!("LineFacet {}", env!("CARGO_PKG_VERSION"));
+        if self.e.tray.is_none() {
+            self.e.tray = Some(crate::tray::Tray::start(ctx, title.clone()));
         }
+        #[cfg(windows)]
+        if let Some(t) = &self.e.tray {
+            crate::tray::menu_viewport(ctx, t, title.clone());
+        }
+        let acts = self.e.tray.as_ref().map(|t| t.take()).unwrap_or_default();
+        for a in acts {
+            self.tray_action(ctx, a);
+        }
+        // ✕: ask whether to quit or only close the window (LineFacet stays in the tray), unless remembered
+        if ctx.input(|i| i.viewport().close_requested()) && !self.x.quitting {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            match self.x.prefs.close_action.as_str() {
+                "quit" => self.quit_app(ctx),
+                "tray" => self.to_tray(ctx),
+                _ => self.e.close_ask = Some(false),
+            }
+        }
+        self.close_dialog(ctx);
         if !(self.in_call || self.dialing) {
             self.e.call_hidden = false;
         }
@@ -587,15 +741,15 @@ impl App {
         th::card(ui, |ui| {
             ui.set_width(ui.available_width());
             th::title(ui, tr("后台运行"));
-            let mut keep = self.x.prefs.keep_online;
-            if th::toggle(
-                ui,
-                &mut keep,
-                &tr("关闭窗口后保持在线（最小化，来电和短信照常提醒）"),
-            )
-            .changed()
-            {
-                self.x.prefs.keep_online = keep;
+            ui.label(th::text(tr("点窗口右上角的 × 时"), 12.5, th::INK));
+            let mut c = self.x.prefs.close_action.clone();
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut c, "ask".to_string(), tr("每次询问"));
+                ui.radio_value(&mut c, "tray".to_string(), tr("关闭窗口，托盘保持在线"));
+                ui.radio_value(&mut c, "quit".to_string(), tr("退出软件"));
+            });
+            if c != self.x.prefs.close_action {
+                self.x.prefs.close_action = c;
                 self.x.prefs.save();
             }
             let mut auto = *self.e.autostart.get_or_insert_with(autostart_on);

@@ -24,6 +24,8 @@ const T1: u64 = 500;
 const T2: u64 = 4_000;
 /// Group messages (server doc 群组短信; docs/群组短信-客户端实现.md).
 pub const GROUP_CONTENT_TYPE: &str = "application/vnd.linefacet.group+json";
+/// Live location sharing (docs/server/实时位置共享.md): start / update / stop, never a text message.
+pub const LOCATION_CONTENT_TYPE: &str = "application/vnd.linefacet.location+json";
 const TIMEOUT: u64 = 32_000; // 64·T1
 /// How long the user has to answer the peer's video request (server doc: no choice in 45 s = declined).
 const VIDEO_ASK: u64 = 45_000;
@@ -118,6 +120,11 @@ pub enum Action {
         body: String,
         sent: bool,
         at: Option<u64>,
+    },
+    /// A live location update (JSON) from an extension, already answered 200.
+    Location {
+        from: String,
+        body: String,
     },
     /// Another device of this extension is in a call (`device` "" = unknown) or no longer is. While active,
     /// calls are dialled only to emergency numbers; messages keep working.
@@ -1062,6 +1069,12 @@ impl Engine {
         self.message(target_user, FILE_CONTENT_TYPE, body.into_bytes())
     }
 
+    /// One live location update (`{"v":1,"op":…}` JSON) to an extension; the answer comes back as
+    /// [`Action::MessageResult`] with this id.
+    pub fn send_location(&mut self, target_user: &str, body: &str) -> (String, Vec<Action>) {
+        self.message(target_user, LOCATION_CONTENT_TYPE, body.as_bytes().to_vec())
+    }
+
     fn message(&mut self, target: &str, ctype: &str, body: Vec<u8>) -> (String, Vec<Action>) {
         let uri = format!("sip:{}@{}", target, self.acct.domain);
         let call_id = token(12);
@@ -1978,6 +1991,9 @@ impl Engine {
             // member list: answered 200 first, then shown as members — never as a text message
             return vec![ok, Action::ConferenceRoster(body)];
         }
+        if ctype.starts_with(LOCATION_CONTENT_TYPE) {
+            return vec![ok, Action::Location { from, body }];
+        }
         if ctype.starts_with(GROUP_CONTENT_TYPE) {
             let sent = msg
                 .header("X-LineFacet-Sent")
@@ -2699,6 +2715,28 @@ mod tests {
         assert_eq!(sent(&acts)[0].method(), Some("ACK"));
         assert!(matches!(&acts[1], Action::Connected { audio, .. } if !audio.send));
         assert_eq!(acts[2], Action::Held(true));
+    }
+
+    #[test]
+    fn live_location_messages() {
+        // docs/server/实时位置共享.md: answered 200, never a text message; ours go out with the same type
+        let mut e = Engine::new(acct());
+        let body = r#"{"v":1,"op":"update","session":"ab12","lat":22.5,"lon":113.9,"acc":8,"time":1798761600}"#;
+        let m = format!("MESSAGE sip:1001@x SIP/2.0\r\nVia: SIP/2.0/UDP s;branch=z9hG4bKl\r\nFrom: <sip:1202@NexusLink>;tag=t\r\nTo: <sip:1001@NexusLink>\r\nCall-ID: l1\r\nCSeq: 1 MESSAGE\r\nContent-Type: application/vnd.linefacet.location+json\r\n\r\n{body}");
+        let acts = e.on_sip(m.as_bytes());
+        assert_eq!(sent(&acts)[0].status(), Some(200));
+        assert_eq!(
+            acts[1],
+            Action::Location {
+                from: "1202".into(),
+                body: body.into()
+            }
+        );
+        assert_eq!(acts.len(), 2);
+        let (_, acts) = e.send_location("1202", r#"{"v":1,"op":"stop","session":"ab12"}"#);
+        let out = sent(&acts).remove(0);
+        assert_eq!(out.header("Content-Type"), Some(LOCATION_CONTENT_TYPE));
+        assert!(out.start_line.starts_with("MESSAGE sip:1202@NexusLink"));
     }
 
     #[test]
