@@ -8,8 +8,65 @@ use std::path::PathBuf;
 const MAX_CALLS: usize = 500;
 const MAX_MESSAGES: usize = 3000;
 
+/// Calls, messages and contacts belong to one extension: each has a folder of its own (profiles/<user@server>),
+/// so signing in with another extension shows none of the first one's records (and uploads none of its contacts).
+const PER_EXTENSION: [&str; 3] = ["calls.json", "messages.json", "contacts.json"];
+static PROFILE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
 fn path(name: &str) -> PathBuf {
+    let p = PROFILE.lock().unwrap();
+    if !p.is_empty() && PER_EXTENSION.contains(&name) {
+        return crate::paths::data_dir()
+            .join("profiles")
+            .join(&*p)
+            .join(name);
+    }
     crate::paths::data_dir().join(name)
+}
+
+/// The extension whose records are in use now ("" before the first sign-in).
+pub fn current_profile() -> String {
+    PROFILE.lock().unwrap().clone()
+}
+
+/// The folder name for an extension ("1201@pbx.example.com").
+pub fn profile_key(account: &str) -> String {
+    account
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "@._-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(120)
+        .collect()
+}
+
+/// Switches to this extension's records; true when it is another one than before (reload them then). The records
+/// from before versions with profiles belong to the first extension that signs in here.
+pub fn use_profile(account: &str) -> bool {
+    let key = profile_key(account);
+    if key.is_empty() || key.starts_with('@') || *PROFILE.lock().unwrap() == key {
+        return false;
+    }
+    let root = crate::paths::data_dir();
+    let dir = root.join("profiles").join(&key);
+    let _ = std::fs::create_dir_all(&dir);
+    let owner = root.join("profiles").join("legacy_owner.txt");
+    if !owner.exists() {
+        let _ = std::fs::write(&owner, &key);
+        for f in PER_EXTENSION {
+            if root.join(f).is_file() && !dir.join(f).exists() {
+                let _ = std::fs::rename(root.join(f), dir.join(f));
+            }
+        }
+    }
+    *PROFILE.lock().unwrap() = key;
+    true
 }
 
 fn read(name: &str) -> Value {
@@ -22,6 +79,9 @@ fn read(name: &str) -> Value {
 /// Write via a temporary file and rename, so a crash never leaves half a file.
 fn write(name: &str, v: &Value) {
     let p = path(name);
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
     let tmp = p.with_extension("tmp");
     if std::fs::write(&tmp, v.to_string()).is_ok() {
         let _ = std::fs::rename(&tmp, &p);
@@ -167,7 +227,8 @@ pub struct Msg {
     pub read: bool,
     /// Our own message: the app's id while it is on its way, "" once settled.
     pub tag: String,
-    /// 0 = delivered (or received), 1 = sending, 2 = not delivered (red, can be resent).
+    /// 0 = delivered (or received), 1 = sending, 2 = not delivered (red, can be resent),
+    /// 3 = no answer from the server: kept and sent again by itself (same Call-ID).
     pub state: u8,
     /// In a group (`peer` is "group:<id>"): who wrote it, whether it mentions us, whether it is a change
     /// (member added, renamed…) shown as a grey line, the message id shared by all members, and why it did
@@ -184,6 +245,15 @@ pub struct Msg {
     pub recalled: bool,
     /// The attachment is a voice message (`"voice": true`).
     pub voice: bool,
+    /// Ours, to an extension: the other side has read it (its read receipt named our `mid`).
+    pub seen: bool,
+    /// Theirs: the server has been told that we read it (op read).
+    pub receipt: bool,
+    /// Ours: the Call-ID it went out with (sent again with the same one), the server's state
+    /// (sent / waiting / delivered / read, "" = not reported) and whether the other side reports reads.
+    pub cid: String,
+    pub sstate: String,
+    pub srv_receipt: bool,
 }
 
 pub fn load_messages() -> Vec<Msg> {
@@ -201,7 +271,6 @@ pub fn load_messages() -> Vec<Msg> {
                         .filter(|f| f.is_object())
                         .map(|f| (s(f, "id"), s(f, "name"), s(f, "kind"), n(f, "size"))),
                     read: v.get("read").and_then(|x| x.as_bool()).unwrap_or(true),
-                    tag: String::new(),
                     from: s(v, "from"),
                     mention: b(v, "mention"),
                     event: b(v, "event"),
@@ -211,9 +280,17 @@ pub fn load_messages() -> Vec<Msg> {
                     reply: s(v, "reply"),
                     recalled: b(v, "recalled"),
                     voice: b(v, "voice"),
-                    // still "sending" when the app closed: it never got its answer
-                    state: match n(v, "state") {
-                        0 => 0,
+                    tag: s(v, "tag"),
+                    seen: b(v, "seen"),
+                    receipt: b(v, "receipt"),
+                    cid: s(v, "cid"),
+                    sstate: s(v, "sstate"),
+                    srv_receipt: b(v, "srv_receipt"),
+                    // 3 = the server never answered: sent again with its Call-ID; one still "sending" when the app
+                    // closed never got its answer either and goes again too
+                    state: match (n(v, "state"), s(v, "cid").is_empty()) {
+                        (0, _) => 0,
+                        (1 | 3, false) => 3,
                         _ => 2,
                     },
                 })
@@ -238,7 +315,9 @@ pub fn save_messages(m: &mut Vec<Msg>) {
                 .unwrap_or(Value::Null);
             json!({"peer": x.peer, "me": x.me, "at": x.at, "text": x.text, "file": file, "read": x.read, "state": x.state,
                    "from": x.from, "mention": x.mention, "event": x.event, "mid": x.mid, "note": x.note,
-                   "seq": x.seq, "reply": x.reply, "recalled": x.recalled, "voice": x.voice})
+                   "seq": x.seq, "reply": x.reply, "recalled": x.recalled, "voice": x.voice,
+                   "seen": x.seen, "receipt": x.receipt, "tag": String::new(),
+                   "cid": x.cid, "sstate": x.sstate, "srv_receipt": x.srv_receipt})
         })
         .collect();
     write("messages.json", &Value::Array(arr));
@@ -263,6 +342,11 @@ pub struct Contact {
     pub wait: String,
     /// Picture file in data/avatars ("" = the first letter of the name).
     pub photo: String,
+    /// 分组, as on the other devices (contacts sync).
+    pub group: String,
+    /// The picture as the small JPEG in Base64 the devices share, and the file it was made from.
+    pub avatar_b64: String,
+    pub avatar_of: String,
 }
 
 pub fn load_contacts() -> Vec<Contact> {
@@ -291,6 +375,9 @@ pub fn load_contacts() -> Vec<Contact> {
                     ring: s(v, "ring"),
                     wait: s(v, "wait"),
                     photo: s(v, "photo"),
+                    group: s(v, "group"),
+                    avatar_b64: s(v, "avatar_b64"),
+                    avatar_of: s(v, "avatar_of"),
                 })
                 .filter(|c| !c.name.is_empty())
                 .collect()
@@ -304,7 +391,8 @@ pub fn save_contacts(c: &[Contact]) {
         .map(|x| {
             json!({"name": x.name, "numbers": x.numbers, "company": x.company, "note": x.note,
                        "title": x.title, "email": x.email, "address": x.address, "blog": x.blog,
-                       "birthday": x.birthday, "ring": x.ring, "wait": x.wait, "photo": x.photo})
+                       "birthday": x.birthday, "ring": x.ring, "wait": x.wait, "photo": x.photo,
+                       "group": x.group, "avatar_b64": x.avatar_b64, "avatar_of": x.avatar_of})
         })
         .collect();
     write("contacts.json", &Value::Array(arr));

@@ -873,3 +873,70 @@ pub fn plain_icon(ui: &mut Ui, icons: &Icons, icon: &str, d: f32) -> Response {
     }
     resp
 }
+
+/// Content centred at most `max` wide (a maximised window otherwise looks empty with everything stretched).
+pub fn centered<R>(ui: &mut Ui, max: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let avail = ui.available_width();
+    let w = avail.min(max);
+    let pad = ((avail - w) / 2.0).max(0.0);
+    ui.horizontal_top(|ui| {
+        ui.add_space(pad);
+        ui.vertical(|ui| {
+            ui.set_width(w);
+            add(ui)
+        })
+        .inner
+    })
+    .inner
+}
+
+/// A list entry like the phone's: icon disc, title, one grey line, chevron; the whole card is clickable.
+pub fn entry(ui: &mut Ui, icons: &Icons, icon: &str, title: &str, sub: &str) -> Response {
+    let r = egui::Frame::none()
+        .fill(CARD)
+        .rounding(Rounding::same(18.0))
+        .inner_margin(egui::Margin::symmetric(18.0, 14.0))
+        .shadow(Shadow {
+            offset: Vec2::new(0.0, 4.0),
+            blur: 18.0,
+            spread: 0.0,
+            color: Color32::from_rgba_unmultiplied(70, 60, 160, 20),
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (disc, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                ui.painter().circle_filled(disc.center(), 20.0, LIGHT);
+                let (sz, tint) = if icon.starts_with("logo") {
+                    (28.0, Color32::WHITE)
+                } else {
+                    (22.0, ACCENT)
+                };
+                icons.paint(
+                    ui,
+                    icon,
+                    Rect::from_center_size(disc.center(), Vec2::splat(sz)),
+                    tint,
+                );
+                ui.add_space(6.0);
+                ui.vertical(|ui| {
+                    ui.label(strong(title, 15.0, INK));
+                    if !sub.is_empty() {
+                        ui.label(text(sub, 12.5, SECOND));
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (c, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                    let p = c.center();
+                    let st = egui::Stroke::new(2.0_f32, SECOND);
+                    ui.painter()
+                        .line_segment([p + Vec2::new(-3.0, -6.0), p + Vec2::new(3.0, 0.0)], st);
+                    ui.painter()
+                        .line_segment([p + Vec2::new(3.0, 0.0), p + Vec2::new(-3.0, 6.0)], st);
+                });
+            });
+        })
+        .response;
+    r.interact(Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}

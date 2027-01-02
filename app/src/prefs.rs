@@ -36,6 +36,9 @@ pub struct Prefs {
     pub backdrop: String,
     /// The window's ✕: "ask" each time, "tray" (close the window, stay in the tray), "quit".
     pub close_action: String,
+    /// Settings sync (docs/server/设置同步.md): the last values sent, and when the user changed each name.
+    pub sync_values: Value,
+    pub sync_times: Value,
 }
 
 impl Default for Prefs {
@@ -67,6 +70,8 @@ impl Default for Prefs {
             keep_online: true,
             backdrop: "bing".into(),
             close_action: "ask".into(),
+            sync_values: json!({}),
+            sync_times: json!({}),
         }
     }
 }
@@ -100,6 +105,16 @@ impl Prefs {
         p.guide_version = st(&v, "guide_version", "");
         p.instance = st(&v, "instance", "");
         p.keep_online = bo(&v, "keep_online", true);
+        p.sync_values = v
+            .get("sync_values")
+            .cloned()
+            .filter(|x| x.is_object())
+            .unwrap_or(json!({}));
+        p.sync_times = v
+            .get("sync_times")
+            .cloned()
+            .filter(|x| x.is_object())
+            .unwrap_or(json!({}));
         p.close_action = match st(&v, "close_action", "ask").as_str() {
             "tray" => "tray".into(),
             "quit" => "quit".into(),
@@ -127,6 +142,8 @@ impl Prefs {
             "keep_online": self.keep_online,
             "backdrop": self.backdrop,
             "close_action": self.close_action,
+            "sync_values": self.sync_values,
+            "sync_times": self.sync_times,
         });
         let p = path();
         let tmp = p.with_extension("tmp");
@@ -139,6 +156,149 @@ impl Prefs {
     pub fn touch(&mut self) {
         self.changed_at = crate::records::unix_now() * 1000;
         self.save();
+    }
+
+    /// The synced settings under the server's names, the same as the phone: the common ones (language, key_tone,
+    /// message_tone, hold_music) and "linefacet.*" for what only LineFacet has. Servers, passwords, devices and the
+    /// voicemail connection are never synced.
+    pub fn items(&self) -> serde_json::Map<String, Value> {
+        let builtin = |v: &str| {
+            v == "silent"
+                || v.strip_prefix("builtin:").map(|n| n.parse::<u32>().is_ok()) == Some(true)
+        };
+        let mut o = serde_json::Map::new();
+        o.insert(
+            "language".into(),
+            match self.lang.as_str() {
+                "simp" => json!("zh-CN"),
+                "trad" => json!("zh-TW"),
+                "en" => json!("en-US"),
+                _ => Value::Null,
+            },
+        );
+        o.insert("key_tone".into(), json!(self.key_tones));
+        o.insert("message_tone".into(), json!(self.sms_tone != "silent"));
+        o.insert("hold_music".into(), json!(self.wait_tone != "silent"));
+        // a sound imported on this computer exists only here: not sent
+        if builtin(&self.ring) {
+            o.insert("linefacet.ringtone".into(), json!(self.ring));
+        }
+        if builtin(&self.sms_tone) && self.sms_tone != "silent" {
+            o.insert("linefacet.message_ringtone".into(), json!(self.sms_tone));
+        }
+        if builtin(&self.wait_tone) && self.wait_tone != "silent" {
+            o.insert("linefacet.wait_tone".into(), json!(self.wait_tone));
+        }
+        o.insert("linefacet.auto_record".into(), json!(self.auto_record));
+        o.insert("linefacet.enter_sends".into(), json!(self.enter_sends));
+        o.insert("linefacet.srtp".into(), json!(self.secure));
+        let r = &self.rules;
+        o.insert(
+            "linefacet.blocking".into(),
+            json!({"on": r.on, "calls": r.calls, "sms": r.sms, "hidden": r.hidden, "strangers": r.strangers,
+                   "numbers": r.numbers, "words": r.words}),
+        );
+        o
+    }
+
+    /// Every synced setting with the time the user last changed it (0: never here); changes since the last call
+    /// get the current time.
+    pub fn stamped_items(&mut self) -> serde_json::Map<String, Value> {
+        let now = self.items();
+        let t = crate::records::unix_now();
+        let mut out = serde_json::Map::new();
+        for (k, v) in &now {
+            if let Some(last) = self.sync_values.get(k) {
+                if last != v {
+                    self.sync_times[k] = json!(t);
+                }
+            }
+            out.insert(
+                k.clone(),
+                json!({"value": v, "time": self.sync_times.get(k).and_then(|x| x.as_u64()).unwrap_or(0)}),
+            );
+        }
+        self.sync_values = Value::Object(now);
+        out
+    }
+
+    /// Settings another device changed (name → value; null = removed). Values out of range are ignored.
+    pub fn apply_items(&mut self, items: &serde_json::Map<String, Value>) {
+        let builtin = |v: &str| {
+            v == "silent"
+                || v.strip_prefix("builtin:").map(|n| n.parse::<u32>().is_ok()) == Some(true)
+        };
+        if let Some(l) = items.get("language").and_then(|v| v.as_str()) {
+            match l {
+                "zh-CN" => self.lang = "simp".into(),
+                "zh-TW" => self.lang = "trad".into(),
+                "en-US" => self.lang = "en".into(),
+                _ => {}
+            }
+        }
+        if let Some(b) = items.get("key_tone").and_then(|v| v.as_bool()) {
+            self.key_tones = b;
+        }
+        if let Some(r) = items.get("linefacet.ringtone").and_then(|v| v.as_str()) {
+            if builtin(r) {
+                self.ring = r.into();
+            }
+        }
+        let tone = |cur: &mut String, on: Option<&Value>, sound: Option<&Value>| {
+            if on == Some(&json!(false)) {
+                *cur = "silent".into();
+            } else if let Some(s) = sound
+                .and_then(|v| v.as_str())
+                .filter(|s| builtin(s) && *s != "silent")
+            {
+                *cur = s.into();
+            } else if on == Some(&json!(true)) && cur == "silent" {
+                *cur = "builtin:0".into();
+            }
+        };
+        tone(
+            &mut self.sms_tone,
+            items.get("message_tone"),
+            items.get("linefacet.message_ringtone"),
+        );
+        tone(
+            &mut self.wait_tone,
+            items.get("hold_music"),
+            items.get("linefacet.wait_tone"),
+        );
+        if let Some(b) = items.get("linefacet.auto_record").and_then(|v| v.as_bool()) {
+            self.auto_record = b;
+        }
+        if let Some(b) = items.get("linefacet.enter_sends").and_then(|v| v.as_bool()) {
+            self.enter_sends = b;
+        }
+        if let Some(b) = items.get("linefacet.srtp").and_then(|v| v.as_bool()) {
+            self.secure = b;
+        }
+        if let Some(b) = items.get("linefacet.blocking").and_then(|v| v.as_object()) {
+            let r = &mut self.rules;
+            let flag = |k: &str, d: bool| b.get(k).and_then(|v| v.as_bool()).unwrap_or(d);
+            r.on = flag("on", r.on);
+            r.calls = flag("calls", r.calls);
+            r.sms = flag("sms", r.sms);
+            r.hidden = flag("hidden", r.hidden);
+            r.strangers = flag("strangers", r.strangers);
+            let list = |k: &str| {
+                b.get(k).and_then(|v| v.as_array()).map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect::<Vec<_>>()
+                })
+            };
+            if let Some(n) = list("numbers") {
+                r.numbers = n;
+            }
+            if let Some(w) = list("words") {
+                r.words = w;
+            }
+        }
+        // applied, not changed here: nothing to send back
+        self.sync_values = Value::Object(self.items());
     }
 
     /// The part every device shares, as the server stores it (`settings` object of the sync document).

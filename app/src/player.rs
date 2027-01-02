@@ -6,8 +6,8 @@
 //!
 //! The picture: the H.264 track read with the `mp4` crate, decoded with openh264 on a background thread.
 //! The sound: decoded with symphonia and played with cpal; the picture follows the sound's clock. Other
-//! formats (MKV, WebM, AVI, WMV, H.265…) are converted with the system's ffmpeg first; without ffmpeg the
-//! system's player opens the file.
+//! formats are not converted here: like other chat apps the sender sends H.264 MP4 (the phone transcodes
+//! before sending), so what arrives plays here.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -140,12 +140,7 @@ impl Player {
 
     /// The pictures from `from` seconds on.
     fn spawn_picture(&self, ctx: egui::Context, from: f64) {
-        let (note, pcm_slot, play_path, converted) = (
-            self.note.clone(),
-            self.pcm.clone(),
-            self.play_path.clone(),
-            self.converted.clone(),
-        );
+        let play_path = self.play_path.clone();
         let (frame, turns, duration, stop, ended, clock, audio, error) = (
             self.frame.clone(),
             self.turns.clone(),
@@ -185,49 +180,10 @@ impl Player {
                 true
             };
             let path = play_path.lock().unwrap().clone();
+            // never converted here (that is the sender's job: phones send H.264 MP4); what cannot be decoded says so
             if let Err(e) = decode(&path, &stop, &turns, &duration, from, &mut show) {
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                if converted.lock().unwrap().is_some() {
+                if !stop.load(Ordering::Relaxed) {
                     *error.lock().unwrap() = Some(e);
-                } else {
-                    // not MP4 + H.264 (MKV, WebM, AVI, WMV, FLV, MPEG, H.265…): convert with ffmpeg, then play
-                    *note.lock().unwrap() = Some(crate::i18n::tr("正在转换视频格式，请稍候…"));
-                    ctx.request_repaint();
-                    match crate::mediaprep::video_ffmpeg(&path) {
-                        Some(conv) if !stop.load(Ordering::Relaxed) => {
-                            *note.lock().unwrap() = None;
-                            *converted.lock().unwrap() = Some(conv.clone());
-                            *play_path.lock().unwrap() = conv.clone();
-                            if let Some(p) = std::fs::read(&conv)
-                                .ok()
-                                .and_then(|b| crate::tones::decode_any(&b))
-                            {
-                                if !p.samples.is_empty() {
-                                    *pcm_slot.lock().unwrap() = Some(Arc::new(p));
-                                }
-                            }
-                            {
-                                let mut c = clock.lock().unwrap();
-                                c.offset = 0.0;
-                                if c.base.is_some() {
-                                    c.base = Some(Instant::now());
-                                }
-                            }
-                            if let Err(e2) = decode(&conv, &stop, &turns, &duration, 0.0, &mut show)
-                            {
-                                *error.lock().unwrap() = Some(e2);
-                            }
-                        }
-                        Some(conv) => {
-                            let _ = std::fs::remove_file(&conv);
-                        }
-                        None => {
-                            *note.lock().unwrap() = None;
-                            *error.lock().unwrap() = Some(e);
-                        }
-                    }
                 }
             }
             if !stop.load(Ordering::Relaxed) {
@@ -329,10 +285,7 @@ impl Player {
             }
         }
         let ended = self.ended.load(Ordering::Relaxed);
-        // a format nothing here can play: the system's player, without asking
-        if self.error.lock().unwrap().is_some() {
-            return (false, true, None);
-        }
+        let error = self.error.lock().unwrap().clone();
         let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut menu = None;
         if ctx.input(|i| i.pointer.delta() != Vec2::ZERO || i.key_pressed(egui::Key::Space)) {
@@ -389,6 +342,14 @@ impl Player {
                     }
                     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
                     p.add(egui::Shape::mesh(mesh));
+                } else if let Some(e) = &error {
+                    p.text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        e,
+                        egui::FontId::proportional(15.0),
+                        Color32::from_white_alpha(220),
+                    );
                 } else {
                     let waiting = self.note.lock().unwrap().clone().unwrap_or_default();
                     if waiting.is_empty() {
@@ -615,6 +576,30 @@ fn spinner(p: &egui::Painter, c: Pos2, t: f64) {
     }
 }
 
+/// A video file's length in whole seconds (MP4 / MOV header), None when it cannot be read.
+pub fn duration(path: &Path) -> Option<u64> {
+    let f = std::fs::File::open(path).ok()?;
+    let size = f.metadata().ok()?.len();
+    let r = mp4::Mp4Reader::read_header(std::io::BufReader::new(f), size).ok()?;
+    let d = r.duration().as_secs_f64();
+    (d > 0.0).then(|| d.round() as u64)
+}
+
+/// Whether the file is already an MP4 with H.264 pictures (plays everywhere, sent as it is).
+pub fn is_h264_mp4(path: &Path) -> bool {
+    let Ok(f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let size = f.metadata().map(|m| m.len()).unwrap_or(0);
+    mp4::Mp4Reader::read_header(std::io::BufReader::new(f), size)
+        .map(|r| {
+            r.tracks()
+                .values()
+                .any(|t| matches!(t.media_type(), Ok(mp4::MediaType::H264)))
+        })
+        .unwrap_or(false)
+}
+
 /// The first picture of a video, upright and at most `max` pixels wide or high (the bubble's thumbnail).
 pub fn first_frame(path: &Path, max: u32) -> Option<Frame> {
     let (stop, turns, dur) = (AtomicBool::new(false), AtomicU64::new(0), Mutex::new(0.0));
@@ -623,29 +608,7 @@ pub fn first_frame(path: &Path, max: u32) -> Option<Frame> {
         got = Some(f());
         false
     });
-    let Some((w, h, rgba)) = got else {
-        // other formats: one picture from the system's ffmpeg, when there is one
-        let out = std::process::Command::new("ffmpeg")
-            .args(["-v", "error", "-i"])
-            .arg(path)
-            .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        let img = image::load_from_memory(&out.stdout).ok()?;
-        let img = if img.width().max(img.height()) > max {
-            img.thumbnail(max, max)
-        } else {
-            img
-        };
-        let rgba = img.to_rgba8();
-        return Some((
-            rgba.width() as usize,
-            rgba.height() as usize,
-            rgba.into_raw(),
-        ));
-    };
+    let (w, h, rgba) = got?;
     let img = image::RgbaImage::from_raw(w as u32, h as u32, rgba)?;
     let img = match turns.load(Ordering::Relaxed) % 4 {
         1 => image::imageops::rotate90(&img),
@@ -686,7 +649,7 @@ fn decode(
         .map_err(|e| format!("{}{e}", crate::i18n::tr("无法打开视频：")))?;
     let size = f.metadata().map(|m| m.len()).unwrap_or(0);
     let mut r = mp4::Mp4Reader::read_header(std::io::BufReader::new(f), size)
-        .map_err(|_| crate::i18n::tr("这个视频的格式暂不支持在软件内播放，可以用系统播放器打开"))?;
+        .map_err(|_| crate::i18n::tr("这个视频的格式软件内暂不能播放"))?;
     let mut other = None;
     let mut found = None;
     for (id, t) in r.tracks() {
@@ -699,11 +662,8 @@ fn decode(
     }
     let Some(id) = found else {
         return Err(match other {
-            Some(c) => format!(
-                "{c}{}",
-                crate::i18n::tr(" 编码的视频暂不支持在软件内播放，可以用系统播放器打开")
-            ),
-            None => crate::i18n::tr("这个文件里没有可以播放的画面，可以用系统播放器打开"),
+            Some(c) => format!("{c}{}", crate::i18n::tr(" 编码的视频软件内暂不能播放")),
+            None => crate::i18n::tr("这个文件里没有可以播放的画面"),
         });
     };
     let t = &r.tracks()[&id];

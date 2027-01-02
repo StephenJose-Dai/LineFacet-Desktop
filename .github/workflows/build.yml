@@ -131,6 +131,10 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: 编译（release）
+        env:
+          # 腾讯位置服务 Key 只在这里从仓库 Secrets 注入，源码里没有
+          LF_TENCENT_KEY: ${{ secrets.TENCENT_MAP_KEY }}
+          LF_TENCENT_SK: ${{ secrets.TENCENT_MAP_SK }}
         run: cargo build --release --bin linefacet --features gui --target ${{ matrix.target }}
 
       - name: 核对版本号
@@ -201,6 +205,10 @@ jobs:
         run: choco install nasm -y
 
       - name: 编译（release）
+        env:
+          # 腾讯位置服务 Key 只在这里从仓库 Secrets 注入，源码里没有
+          LF_TENCENT_KEY: ${{ secrets.TENCENT_MAP_KEY }}
+          LF_TENCENT_SK: ${{ secrets.TENCENT_MAP_SK }}
         run: |
           if ("${{ matrix.nasm }}" -eq "true") { $env:PATH = "C:\Program Files\NASM;$env:PATH" }
           cargo build --release --bin linefacet --features gui --target ${{ matrix.target }}

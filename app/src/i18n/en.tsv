@@ -16,6 +16,11 @@ LineFacet 托盘菜单	LineFacet tray menu
 短信	Messages
 联系人	Contacts
 设置	Settings
+未接来电	Missed calls
+未读短信	Unread messages
+在线	Online
+离线	Offline
+分机	Extension
 退出 LineFacet	Quit LineFacet
 打开主界面	Open main window
 群	Grp
@@ -91,7 +96,6 @@ LineFacet 在托盘里保持在线，来电和短信照常提醒	LineFacet stays
 设备编号	Device ID
 运行内存 RAM	Memory (RAM)
 存储空间 ROM	Disk
-设置同步冲突，稍后重试	Settings sync conflict, will retry
 登录成功，欢迎使用	Signed in — welcome
 右上角显示“已注册”就可以打电话、收发短信了。断网或切换网络后会自动重新连接，不用再登录。	When the top right shows “Registered” you can make calls and send messages. After a network drop or change LineFacet reconnects by itself.
 输入数字就能找到人	Type digits to find people
@@ -121,7 +125,12 @@ LineFacet 在托盘里保持在线，来电和短信照常提醒	LineFacet stays
 拒绝	Declined
 接受	Accept
  上通话，本机只能拨打紧急号码，短信照常使用	; only emergency numbers can be dialled here, messages still work
+发送失败：已取消或对方分机已删除	Not sent: cancelled, or the extension was deleted
+发送失败：对方的客户端不能接收	Not sent: their app cannot receive it
+发送失败：对方分机不存在或已停用	Not sent: no such extension, or it is disabled
 短信未送达 	Message not delivered 
+发送失败：对方分机已删除	Not sent: the extension was deleted
+已在另一台设备上取消发送	Cancelled on another device
 对方当前不能视频（对方的网络设置或软件不支持），继续语音通话	The other side cannot do video right now (network settings or app); the call continues as voice
 已取消视频请求	Video request withdrawn
 对方未同意打开视频，继续语音通话	The other side did not turn on video; the voice call goes on
@@ -131,10 +140,6 @@ LineFacet 在托盘里保持在线，来电和短信照常提醒	LineFacet stays
 已拦截来电 	Blocked call 
 已拦截短信 	Blocked message 
 定位已关闭，已下线	Location is off — signed out
-已同步其他设备的设置	Settings taken from your other device
-设置已同步到其他设备	Settings sent to your other devices
-设置同步失败：	Settings sync failed: 
-设置已是最新	Settings are up to date
 新语音留言 	New voicemail 
 退出 LineFacet（退出后收不到来电）	Quit LineFacet (no calls come in after quitting)
 还原	Restore
@@ -144,14 +149,21 @@ LineFacet 在托盘里保持在线，来电和短信照常提醒	LineFacet stays
 开始使用	Get started
 下一步	Next
 上一步	Back
+正在检查授权…	Checking permissions…
+授权检查	Permission check
+LineFacet 需要下面这些权限才能正常通话和收发消息。全部授权后才能登录。	LineFacet needs these permissions for calls and messages. You can sign in once all are allowed.
+这台电脑关闭了这项权限，需要管理员在系统设置里打开	Switched off for this computer; an administrator must switch it on in the system settings
+已授权	Allowed
+去设置	Settings
+未授权	Not allowed
+还没有授权：	Not allowed yet: 
+。必须全部授权后才能进行下一步；在系统设置里打开后，这里会自动检查。	. All must be allowed to continue; after you switch them on in the system settings this page checks again by itself.
+退出	Quit
+一键授权	Allow all
 LineFacet 使用条款与隐私说明	LineFacet terms of use and privacy notice
 关闭	Close
 不同意并退出	Decline and quit
 同意并继续	Agree and continue
-需要使用位置	Location is required
-和手机版一样，LineFacet 必须允许使用位置并保持定位服务开启才能使用。Windows：设置 > 隐私和安全性 > 位置，打开“定位服务”和“允许桌面应用访问你的位置”。	As on the phone, LineFacet only works with location allowed and the location service on. Windows: Settings > Privacy & security > Location — turn on “Location services” and “Let desktop apps access your location”.
-打开位置设置	Open location settings
-重新检测	Check again
 跟随设置	Use the general setting
 无声	Silent
 我添加的 · 右键删除	Added by me · right-click to delete
@@ -159,7 +171,6 @@ LineFacet 使用条款与隐私说明	LineFacet terms of use and privacy notice
 从文件添加…	Add from file…
 音频	Audio
 账号	Account
-分机	Extension
 退出登录	Sign out
 铃声与提示音	Ringtones and sounds
 来电铃声	Ringtone
@@ -181,7 +192,11 @@ LineFacet 使用条款与隐私说明	LineFacet terms of use and privacy notice
 刷新设备列表	Refresh device list
 更改在下一次通话时生效。	Changes apply from the next call.
 语言 / Language	语言 / Language
+关于 LineFacet	About LineFacet
+检查更新、运行日志、本机信息	Updates, log, this computer
 退出后收不到来电和短信，直到再次打开。	After quitting, no calls or messages come in until you open it again.
+返回更多	Back to More
+返回设置	Back to Settings
 开启骚扰拦截	Turn on blocking
 拦截来电	Block calls
 拦截短信	Block messages
@@ -248,9 +263,17 @@ WAV · 无损，约 1 MB/分钟	WAV · lossless, about 1 MB/min
 正在检查…	Checking…
 已是最新版本	You have the latest version
 发现新版本 	New version 
+当前	Current
 下载并安装	Download and install
+正在下载 	Downloading 
+正在挑选最快的下载线路…	Choosing the fastest download route…
+换一条线路继续	Continuing on another route
+已下载 	Downloaded 
+正在校验安装包…	Verifying the installer…
+线路：	Route: 
  已下载并校验通过	 downloaded and verified
 立即安装	Install now
+更新内容	What's new
 更多	More
 多方会议	Conference
 没有连接到服务器	Not connected to the server
@@ -338,15 +361,17 @@ SIP 端口	SIP port
 本机不是 SIP 分机，只能发文字短信。	This account is not a SIP extension: text only.
 按 	billed as 
  条计费	 messages
-输入短信，回车发送，Shift+Enter 换行	Type a message; Enter sends, Shift+Enter new line
-输入短信，Ctrl+Enter 发送	Type a message, Ctrl+Enter to send
 表情	Emoji
 收藏的表情	Saved stickers
-发送图片或视频	Send a photo or video
 发送文件	Send a file
+发送图片或视频	Send a photo or video
 位置	Location
 录一段语音消息（最长 60 秒）	Record a voice message (up to 60 s)
-发送	Send
+语音通话	Voice call
+请输入您要发送的消息	Type your message
+发送(S)	Send (S)
+回车发送，Shift+Enter 换行	Enter sends, Shift+Enter for a new line
+Ctrl+Enter 发送	Ctrl+Enter sends
 还没有收藏的表情：在图片上右键，选“收藏为表情”	No saved stickers yet: right-click a picture and choose "Save as sticker"
 你	You
  撤回了一条消息	 recalled a message
@@ -354,9 +379,12 @@ SIP 端口	SIP port
 复制坐标	Copy coordinates
 复制内容	Copy
 发送中…	Sending…
+暂时连不上服务端，恢复后自动发送	Cannot reach the server; sent when it is back
+已读	Read
+未读	Not read
+已发送	Sent
 未送达	Not delivered
 点击重新发送	click to send again
-未送达 · 点击重新发送	Not delivered · click to resend
 ＋ 新建	＋ New
 还没有联系人，请新建	No contacts yet—add one
 选择联系人，或点“＋ 新建”	Pick a contact, or click “＋ New”
@@ -379,7 +407,7 @@ SIP 端口	SIP port
 ＋ 添加号码	＋ Add number
 公司	Company
 例如 1990-01-31	e.g. 1990-01-31
-关于 LineFacet	About LineFacet
+查看、播放、管理服务器上的语音留言	View, play and manage voicemail on the server
 版本 	Version 
 本软件由戴戴的Linux强力驱动	Powered by Daidai's Linux
 打开下载文件夹	Open downloads folder
@@ -388,7 +416,6 @@ SIP 端口	SIP port
 本机信息	This computer
 打开定位设置	Open location settings
 重新定位	Locate again
-再看一遍引导	Show the guide again
 运行日志	Log
 复制	Copy
 已复制	Copied
@@ -431,7 +458,6 @@ F11 切换全屏，双击画面切换铺满 / 完整	F11 toggles full screen; do
 我的位置	My location
 [位置]	[Location]
 © 高德地图	© AMap
-中国	China
 点一下在高德地图中打开	Click to open in AMap
 你们正在共享实时位置，点此查看	You are sharing live locations; click to view
 你正在共享实时位置，点此查看	You are sharing your live location; click to view
@@ -449,9 +475,11 @@ F11 切换全屏，双击画面切换铺满 / 完整	F11 toggles full screen; do
 Esc 关闭	Esc to close
 正在定位…	Locating…
 无法确定电脑的位置，可以拖动地图选一个位置	Cannot find this computer's location; drag the map to pick one
+这个版本没有配置腾讯位置服务，只能显示经纬度	This build has no Tencent location service; only coordinates can be shown
 地图上选定的位置	Location picked on the map
 回到我的位置	Back to my location
 拖动地图移动位置，滚轮缩放	Drag the map to move, scroll to zoom
+发送	Send
 无法确定电脑的位置，位置暂时发不出去	Cannot find this computer's location; nothing can be sent yet
 与 	Sharing live location with 
  共享实时位置	 
@@ -474,10 +502,13 @@ Esc 关闭	Esc to close
 留言令牌无效，请重新设置	The voicemail token is invalid; set it again
 留言令牌无效，或你的网络地址不被允许	The voicemail token is invalid or your address is not allowed
 检查更新失败：GitHub 和加速源都连不上，请稍后再试	Update check failed: neither GitHub nor the mirrors can be reached; try again later
+直连	Direct
 下载失败，请检查网络	Download failed: check the network
+已取消下载	Download cancelled
+线路都连不上或返回的不是安装包	No route could be reached or none returned the installer
 无法保存安装包	Cannot save the installer
-安装包校验失败，已换下一个下载源	Installer checksum failed; trying the next download source
-下载源连不上	Download source unreachable
+安装包校验失败（文件不完整或被改动），请重试	Installer check failed (incomplete or changed); try again
+无法写入安装包	Cannot write the installer
 中国香港	Hong Kong (China)
 中国澳门	Macao (China)
 中国台湾	Taiwan (China)
@@ -585,13 +616,17 @@ Esc 关闭	Esc to close
 吉尔吉斯斯坦	Kyrgyzstan
 乌兹别克斯坦	Uzbekistan
 上传响应无法解析	Can't parse the upload response
-正在转换视频格式，请稍候…	Converting the video format, please wait…
 无法打开视频：	Cannot open the video: 
-这个视频的格式暂不支持在软件内播放，可以用系统播放器打开	This video format cannot be played in the app yet; open it with the system player
- 编码的视频暂不支持在软件内播放，可以用系统播放器打开	 video cannot be played in the app yet; open it with the system player
-这个文件里没有可以播放的画面，可以用系统播放器打开	No playable picture in this file; open it with the system player
+这个视频的格式软件内暂不能播放	This video format cannot be played in the app yet
+ 编码的视频软件内暂不能播放	 video cannot be played in the app yet
+这个文件里没有可以播放的画面	No playable picture in this file
 视频解码器无法启动：	The video decoder could not start: 
 这个视频的编码暂不支持在软件内播放，可以用系统播放器打开	This video's encoding cannot be played in the app yet; open it with the system player
+摄像头	Camera
+通知	Notifications
+通话时让对方听到你的声音、录制语音消息	So the other side hears you in calls, and for voice messages
+发送位置、共享实时位置，紧急呼叫时告诉接警员你在哪里	Send your location, share it live, and tell emergency services where you are
+来电、新短信和未接来电提醒	Alerts for calls, new messages and missed calls
 设置环境变量后再运行：\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\n命令：dial <分机> | video <分机> | conf <分机,分机> | sms <分机> <内容> | answer | vanswer | hangup | quit	Set the environment variables, then run:\n  LINEFACET_USER / LINEFACET_PASS / LINEFACET_DOMAIN\n  LINEFACET_SERVER=host:port  [LINEFACET_LOCAL_HOST] [LINEFACET_LOCAL_PORT]\nCommands: dial <ext> | video <ext> | conf <ext,ext> | sms <ext> <text> | answer | vanswer | hangup | quit
 已发送注册请求。输入命令（dial/video/conf/sms/answer/vanswer/hangup/quit）：	Registration request sent. Enter a command (dial/video/conf/sms/answer/vanswer/hangup/quit):
 未知命令	Unknown command
@@ -639,7 +674,7 @@ Esc 关闭	Esc to close
 [音频]	[Audio]
 当前账户暂不支持文件短信	This account can't send files
 下载失败：	Download failed: 
-无法播放这条语音	Couldn't play this voice message
+这段声音的格式软件内暂不能播放	This audio format cannot be played in the app yet
 已下载到 	Downloaded to 
 保存失败：	Save failed: 
 已保存到 	Saved to 
@@ -711,8 +746,6 @@ Esc 关闭	Esc to close
 群名	Group name
 群公告（留空为清除）	Group notice (empty to clear)
 发布	Publish
-已读	Read
-未读	Not read
 只有管理员可以新建群组	Only administrators can create groups
 选择要提醒的人	Who to mention
 所有人	everyone
@@ -720,6 +753,14 @@ Esc 关闭	Esc to close
 正在上传	Uploading
 本机已没有这个附件，请重新选择	This attachment is no longer on this device; please choose it again
 群组消息和成员变动都会保存在服务器上（服务端存档）。	All group messages and member changes are kept on the server (server archive).
+联系人同步：服务端不接受部分联系人	Contacts sync: the server refused some contacts
+通话结束	Call ended
+对方未接听	No answer
+对方忙	Busy
+已取消	Cancelled
+已转到语音留言	Went to voicemail
+已同步其他设备的设置	Settings taken from your other device
+已同步其他设备的联系人	Contacts synced from your other devices
 输出音频错误：	Audio output error: 
 输入音频错误：	Audio input error: 
 工商银行	工商银行
@@ -894,7 +935,6 @@ Linefacet 经典提示	Linefacet classic
 服务器没有响应	The server did not respond
 会议操作没有响应	The conference control got no answer
 对方的媒体设置不兼容	The other side's media settings are not compatible
-已取消	Cancelled
 通话已断开	The call was disconnected
 其他 SIP 软件	other SIP apps
 此分机已在其他设备登录，本机已退出	This extension signed in on another device; signed out here

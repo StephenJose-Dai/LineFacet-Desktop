@@ -160,20 +160,27 @@ impl App {
     /// One text message, tracked until the server answers (red and resendable when it fails).
     pub(super) fn send_text(&mut self, to: &str, text: &str) {
         self.x.msg_seq += 1;
-        let tag = format!("m{}", self.x.msg_seq);
-        self.send(Command::Sms {
-            target: to.to_string(),
-            text: text.to_string(),
-            tag: tag.clone(),
-        });
+        // random: it is the message's Call-ID (kept, so that sending it again uses the same one)
+        let tag = crate::groups::client_id();
+        let online = self.worker.is_some() && self.x.registered;
+        if online {
+            self.send(Command::Sms {
+                target: to.to_string(),
+                text: text.to_string(),
+                tag: tag.clone(),
+            });
+        }
         self.messages.push(Msg {
             peer: to.to_string(),
             me: true,
             at: records::unix_now(),
             text: text.to_string(),
             read: true,
-            tag,
-            state: if self.worker.is_some() { 1 } else { 2 },
+            mid: linefacet_engine::call::message_id(&tag, self.user.trim()),
+            cid: tag.clone(),
+            tag: if online { tag } else { String::new() },
+            // not connected: kept here and sent by itself after login
+            state: if online { 1 } else { 3 },
             ..Default::default()
         });
         self.messages_dirty = true;
@@ -185,6 +192,12 @@ impl App {
         th::icon_button(ui, &icons, icon, tint, th::LIGHT, 34.0).on_hover_text(hover)
     }
 
+    pub(super) fn unread_count(&self) -> usize {
+        self.unread()
+    }
+    pub(super) fn missed_count(&self) -> usize {
+        self.missed()
+    }
     fn unread(&self) -> usize {
         self.messages.iter().filter(|m| !m.me && !m.read).count()
     }
@@ -878,7 +891,7 @@ impl App {
                                             if let Some(c) = self.contacts.get_mut(i) {
                                                 c.numbers.push(typed.clone());
                                             }
-                                            records::save_contacts(&self.contacts);
+                                            self.save_contacts_synced();
                                             self.note(tr("已保存"));
                                         }
                                     });
@@ -1403,13 +1416,16 @@ impl App {
             }
         } else {
             let peer = self.chat_peer.clone();
-            for m in self
-                .messages
-                .iter_mut()
-                .filter(|m| m.peer == peer && !m.read)
-            {
-                m.read = true;
-                self.messages_dirty = true;
+            // read only while LineFacet is really in front (not minimised, not in the tray)
+            if self.foreground(ui.ctx()) {
+                for m in self
+                    .messages
+                    .iter_mut()
+                    .filter(|m| m.peer == peer && !m.read)
+                {
+                    m.read = true;
+                    self.messages_dirty = true;
+                }
             }
             let group = self.group_of(&peer).cloned();
             ui.horizontal(|ui| {
@@ -1489,7 +1505,7 @@ impl App {
             let now = records::unix_now();
             egui::ScrollArea::vertical()
                 .id_salt("chat")
-                .max_height((h - 232.0 - if self.show_emoji { 196.0 } else { 0.0 }).max(120.0))
+                .max_height((h - 250.0 - if self.show_emoji { 196.0 } else { 0.0 }).max(120.0))
                 .stick_to_bottom(true)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -1564,118 +1580,130 @@ impl App {
         if self.voice_bar(ui) {
             return;
         }
-        // one white box: the text on top, a row of plain icons under it, 发送 at the right (WeChat PC)
+        // WeChat PC: a thin line, the tool row (表情 收藏 文件 图片 位置 语音 … 语音通话 视频通话 at the right),
+        // the text without a frame, and 发送(S) at the bottom right
         let icons = self.icons.clone().expect("icons load on the first frame");
         let can_send = !self.sms_to.trim().is_empty() && !self.sms_text.trim().is_empty();
         let mut send_now = false;
-        egui::Frame::none()
-            .fill(Color32::WHITE)
-            .rounding(14.0)
-            .stroke(egui::Stroke::new(
-                1.0_f32,
-                Color32::from_rgb(0xe3, 0xe5, 0xf2),
-            ))
-            .inner_margin(egui::Margin {
-                left: 6.0,
-                right: 10.0,
-                top: 4.0,
-                bottom: 8.0,
-            })
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let id = ui.make_persistent_id("sms-text");
-                // Enter sends or makes a new line, as set (Shift+Enter / Ctrl+Enter do the other)
-                send_now |= self.enter_sends_now(ui, id);
-                let before = self.sms_text.chars().count();
-                let hint = if self.x.prefs.enter_sends {
-                    tr("输入短信，回车发送，Shift+Enter 换行")
-                } else {
-                    tr("输入短信，Ctrl+Enter 发送")
-                };
-                let r = ui.add(
-                    egui::TextEdit::multiline(&mut self.sms_text)
-                        .id(id)
-                        .frame(false)
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(th::hint(&hint))
-                        .margin(Vec2::new(8.0, 6.0)),
-                );
-                // typing @ in a group opens the member list
-                if is_group
-                    && r.changed()
-                    && self.sms_text.chars().count() == before + 1
-                    && self.sms_text.ends_with('@')
+        let (line, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(line, 0.0, Color32::from_rgb(0xe6, 0xe7, 0xef));
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if ext {
+                let on = self.show_emoji && self.c.emoji_tab == 0;
+                if th::plain_icon(ui, &icons, "ic_msg_smile", 28.0)
+                    .on_hover_text(tr("表情"))
+                    .clicked()
                 {
-                    self.c.pick_mention = true;
+                    self.c.emoji_tab = 0;
+                    self.show_emoji = !on;
                 }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if ext {
-                        let on = self.show_emoji && self.c.emoji_tab == 0;
-                        if th::plain_icon(ui, &icons, "ic_msg_smile", 30.0)
-                            .on_hover_text(tr("表情"))
-                            .clicked()
-                        {
-                            self.c.emoji_tab = 0;
-                            self.show_emoji = !on;
-                        }
-                        if rich {
-                            let on = self.show_emoji && self.c.emoji_tab == 1;
-                            if th::plain_icon(ui, &icons, "ic_msg_heart", 30.0)
-                                .on_hover_text(tr("收藏的表情"))
-                                .clicked()
-                            {
-                                self.c.emoji_tab = 1;
-                                self.show_emoji = !on;
-                            }
-                            if th::plain_icon(ui, &icons, "ic_msg_image", 30.0)
-                                .on_hover_text(tr("发送图片或视频"))
-                                .clicked()
-                            {
-                                self.send_media_dialog();
-                            }
-                            if th::plain_icon(ui, &icons, "ic_msg_file", 30.0)
-                                .on_hover_text(tr("发送文件"))
-                                .clicked()
-                            {
-                                self.send_file_dialog();
-                            }
-                        }
-                        let r = th::plain_icon(ui, &icons, "ic_msg_location", 30.0)
-                            .on_hover_text(tr("位置"));
-                        if r.clicked() {
-                            let to = self.sms_to.clone();
-                            self.location_menu(&to, r.rect.left_top());
-                        }
-                        if rich
-                            && th::plain_icon(ui, &icons, "ic_msg_mic", 30.0)
-                                .on_hover_text(tr("录一段语音消息（最长 60 秒）"))
-                                .clicked()
-                            && self.c.voice.is_none()
-                        {
-                            self.start_voice();
-                        }
+                if rich {
+                    let on = self.show_emoji && self.c.emoji_tab == 1;
+                    if th::plain_icon(ui, &icons, "ic_msg_heart", 28.0)
+                        .on_hover_text(tr("收藏的表情"))
+                        .clicked()
+                    {
+                        self.c.emoji_tab = 1;
+                        self.show_emoji = !on;
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (fill, fg) = if can_send {
-                            (th::GREEN, Color32::WHITE)
-                        } else {
-                            (Color32::from_rgb(0xf1, 0xf2, 0xf6), th::SECOND)
-                        };
-                        let b = ui.add_enabled(
-                            can_send,
-                            egui::Button::new(th::text(tr("发送"), 14.0, fg))
-                                .fill(fill)
-                                .rounding(8.0)
-                                .min_size(Vec2::new(76.0, 32.0)),
-                        );
-                        if b.clicked() {
-                            send_now = true;
-                        }
-                    });
+                    if th::plain_icon(ui, &icons, "ic_msg_file", 28.0)
+                        .on_hover_text(tr("发送文件"))
+                        .clicked()
+                    {
+                        self.send_file_dialog();
+                    }
+                    if th::plain_icon(ui, &icons, "ic_msg_image", 28.0)
+                        .on_hover_text(tr("发送图片或视频"))
+                        .clicked()
+                    {
+                        self.send_media_dialog();
+                    }
+                }
+                let r =
+                    th::plain_icon(ui, &icons, "ic_msg_location", 28.0).on_hover_text(tr("位置"));
+                if r.clicked() {
+                    let to = self.sms_to.clone();
+                    self.location_menu(&to, r.rect.left_top());
+                }
+                if rich
+                    && th::plain_icon(ui, &icons, "ic_msg_mic", 28.0)
+                        .on_hover_text(tr("录一段语音消息（最长 60 秒）"))
+                        .clicked()
+                    && self.c.voice.is_none()
+                {
+                    self.start_voice();
+                }
+            }
+            if !is_group && !self.sms_to.trim().is_empty() {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(6.0);
+                    let to = self.sms_to.trim().to_string();
+                    if ext
+                        && th::plain_icon(ui, &icons, "ic_call_video", 28.0)
+                            .on_hover_text(tr("视频通话"))
+                            .clicked()
+                    {
+                        self.place_call(&to, true);
+                    }
+                    if th::plain_icon(ui, &icons, "ic_nav_call", 28.0)
+                        .on_hover_text(tr("语音通话"))
+                        .clicked()
+                    {
+                        self.place_call(&to, false);
+                    }
                 });
-            });
+            }
+        });
+        let id = ui.make_persistent_id("sms-text");
+        // Enter sends or makes a new line, as set (Shift+Enter / Ctrl+Enter do the other); Alt+S sends
+        send_now |= self.enter_sends_now(ui, id);
+        send_now |= can_send && ui.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::S));
+        let before = self.sms_text.chars().count();
+        let r = ui.add(
+            egui::TextEdit::multiline(&mut self.sms_text)
+                .id(id)
+                .frame(false)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY)
+                .hint_text(th::hint(&tr("请输入您要发送的消息")))
+                .margin(Vec2::new(4.0, 4.0)),
+        );
+        // typing @ in a group opens the member list
+        if is_group
+            && r.changed()
+            && self.sms_text.chars().count() == before + 1
+            && self.sms_text.ends_with('@')
+        {
+            self.c.pick_mention = true;
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_space(4.0);
+            let fg = if can_send {
+                Color32::from_rgb(0x07, 0xc1, 0x60)
+            } else {
+                Color32::from_rgb(0xb4, 0xb6, 0xc2)
+            };
+            let b = ui
+                .add(
+                    egui::Button::new(th::text(tr("发送(S)"), 14.0, fg))
+                        .fill(Color32::from_rgb(0xee, 0xef, 0xf3))
+                        .stroke(egui::Stroke::NONE)
+                        .rounding(6.0)
+                        .min_size(Vec2::new(92.0, 32.0)),
+                )
+                .on_hover_text(if self.x.prefs.enter_sends {
+                    tr("回车发送，Shift+Enter 换行")
+                } else {
+                    tr("Ctrl+Enter 发送")
+                });
+            if b.clicked() && can_send {
+                send_now = true;
+            }
+        });
         if send_now {
             self.send_sms_now();
         }
@@ -2017,6 +2045,31 @@ impl App {
                     th::SECOND,
                 ));
             }
+            // 未读 / 已读 as the server reports them (docs/server/未读已读与离线消息.md); 已发送 without a receipt
+            if m.me && m.state == 3 {
+                ui.label(th::text(
+                    tr("暂时连不上服务端，恢复后自动发送"),
+                    11.0,
+                    th::SECOND,
+                ));
+            } else if m.me && m.state == 0 && !group && !m.recalled && !m.sstate.is_empty() {
+                let read = m.seen || m.sstate == "read";
+                ui.label(th::text(
+                    if read {
+                        tr("已读")
+                    } else if m.srv_receipt {
+                        tr("未读")
+                    } else {
+                        tr("已发送")
+                    },
+                    11.0,
+                    if read || !m.srv_receipt {
+                        th::SECOND
+                    } else {
+                        th::ACCENT
+                    },
+                ));
+            }
             if m.me && m.state == 2 && m.file.is_some() {
                 let why = if m.note.is_empty() {
                     tr("未送达")
@@ -2057,7 +2110,21 @@ impl App {
             } else if m.me
                 && m.state == 2
                 && m.file.is_none()
-                && th::soft(ui, &tr("未送达 · 点击重新发送"), th::LIGHT, th::RED).clicked()
+                && th::soft(
+                    ui,
+                    &format!(
+                        "{} · {}",
+                        if m.note.is_empty() {
+                            tr("未送达")
+                        } else {
+                            m.note.clone()
+                        },
+                        tr("点击重新发送")
+                    ),
+                    th::LIGHT,
+                    th::RED,
+                )
+                .clicked()
             {
                 let (to, text) = (m.peer.clone(), m.text.clone());
                 if let Some(i) = self.messages.iter().position(|x| x == m) {
@@ -2128,7 +2195,7 @@ impl App {
                             i += 1;
                             !keys.contains(&(i - 1).to_string())
                         });
-                        records::save_contacts(&self.contacts);
+                        self.save_contacts_synced();
                         self.contact_sel = None;
                         self.editing = false;
                         self.e.managing = None;
@@ -2280,7 +2347,7 @@ impl App {
                     if let Some(i) = self.contact_sel.take() {
                         if i < self.contacts.len() {
                             self.contacts.remove(i);
-                            records::save_contacts(&self.contacts);
+                            self.save_contacts_synced();
                         }
                     }
                 }
@@ -2412,7 +2479,7 @@ impl App {
                         }
                     }
                     self.contact_edit = c;
-                    records::save_contacts(&self.contacts);
+                    self.save_contacts_synced();
                     self.editing = false;
                 }
             }
@@ -2431,93 +2498,178 @@ impl App {
 
     // ------------------------------------------------------------ 更多
 
+    /// 更多: the same entries as the phone (语音留言 …), as a centred list.
     fn more_page(&mut self, ui: &mut egui::Ui, icons: &Icons) {
+        if self.x.sub == more::Sub::Voicemail {
+            return self.voicemail_page(ui);
+        }
         egui::ScrollArea::vertical().show(ui, |ui| {
-            th::card(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    if let Some(t) = icons.get("logo_96") {
-                        ui.add(egui::Image::new(egui::load::SizedTexture::new(t.id(), Vec2::splat(56.0))));
-                    }
-                    ui.vertical(|ui| {
-                        ui.label(th::strong(tr("关于 LineFacet"), 18.0, th::INK));
-                        ui.label(th::text(format!("{}{} · {} {}", tr("版本 "), env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH), 12.5, th::SECOND));
-                        ui.label(th::text(tr("本软件由戴戴的Linux强力驱动"), 12.5, th::SECOND));
-                    });
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if th::soft(ui, &tr("打开下载文件夹"), th::LIGHT, th::ACCENT).clicked() {
-                        open_folder(ui.ctx(), &crate::paths::downloads());
-                    }
-                    if th::soft(ui, &tr("打开数据文件夹"), th::LIGHT, th::ACCENT).clicked() {
-                        open_folder(ui.ctx(), &crate::paths::data_dir());
-                    }
-                });
-                if !self.fonts_ok {
-                    ui.label(th::text(tr("没有找到中文字体，中文可能显示为方块。请安装 Noto Sans CJK 或文泉驿字体。"), 12.5, th::RED));
+            th::centered(ui, 860.0, |ui| {
+                if th::entry(
+                    ui,
+                    icons,
+                    "ic_call_record",
+                    &tr("语音留言"),
+                    &tr("查看、播放、管理服务器上的语音留言"),
+                )
+                .clicked()
+                {
+                    self.x.sub = more::Sub::Voicemail;
+                    self.start_voicemail();
                 }
             });
-            ui.add_space(12.0);
-            self.update_card(ui);
-            ui.add_space(12.0);
-            self.author_card(ui);
-            ui.add_space(12.0);
-            self.storage_card(ui);
-            ui.add_space(12.0);
-            th::card(ui, |ui| {
-                ui.set_width(ui.available_width());
-                th::title(ui, tr("本机信息"));
-                self.device_card(ui);
-                ui.horizontal(|ui| {
-                    ui.label(th::text(tr("位置"), 12.5, th::INK));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // not allowed / switched off: straight to the system's location settings
-                        if matches!(self.x.loc, crate::device::Loc::Denied | crate::device::Loc::Off)
-                            && th::soft(ui, &tr("打开定位设置"), th::LIGHT, th::ACCENT).clicked()
-                        {
-                            crate::device::open_settings();
-                        }
-                        if !matches!(self.x.loc, crate::device::Loc::Searching)
-                            && !matches!(self.x.loc, crate::device::Loc::On(_))
-                            && th::soft(ui, &tr("重新定位"), th::LIGHT, th::ACCENT).clicked()
-                        {
-                            self.x.loc = crate::device::Loc::Searching;
-                            self.relocate();
-                        }
-                        ui.label(th::text(crate::i18n::tr_dyn(&self.x.loc.text()), 12.5, th::SECOND));
+        });
+    }
+
+    /// 关于 LineFacet (设置 › 关于, like the phone): two columns when the window is wide.
+    pub(super) fn about_page(&mut self, ui: &mut egui::Ui, icons: &Icons) {
+        self.back_row(ui, &tr("关于 LineFacet"));
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            th::centered(ui, 1240.0, |ui| {
+                let wide = ui.available_width() >= 980.0;
+                if wide {
+                    ui.columns(2, |c| {
+                        self.about_card(&mut c[0], icons);
+                        c[0].add_space(12.0);
+                        self.update_card(&mut c[0]);
+                        c[0].add_space(12.0);
+                        self.this_computer_card(&mut c[0]);
+                        self.author_card(&mut c[1]);
+                        c[1].add_space(12.0);
+                        self.log_card(&mut c[1]);
                     });
-                });
-                ui.horizontal(|ui| {
-                    if th::soft(ui, &tr("使用条款与隐私说明"), th::LIGHT, th::ACCENT).clicked() {
-                        self.open_terms();
-                    }
-                    if th::soft(ui, &tr("再看一遍引导"), th::LIGHT, th::ACCENT).clicked() {
-                        self.x.guide = Some(0);
-                    }
-                });
-            });            ui.add_space(12.0);
-            th::card(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    th::title(ui, tr("运行日志"));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.log_buttons(ui);
-                        if th::soft(ui, &tr("复制"), th::LIGHT, th::ACCENT).clicked() {
-                            ui.ctx().copy_text(self.log.join("\n"));
-                            self.status = tr("已复制");
-                        }
-                    });
-                });
-                egui::Frame::none().fill(th::FIELD).rounding(12.0).inner_margin(egui::Margin::same(10.0)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    egui::ScrollArea::vertical().max_height(360.0).stick_to_bottom(true).auto_shrink([false, true]).show(ui, |ui| {
-                        for line in &self.log {
-                            ui.label(RichText::new(line).monospace().size(12.0).color(th::INK));
-                        }
-                    });
+                } else {
+                    self.about_card(ui, icons);
+                    ui.add_space(12.0);
+                    self.update_card(ui);
+                    ui.add_space(12.0);
+                    self.author_card(ui);
+                    ui.add_space(12.0);
+                    self.this_computer_card(ui);
+                    ui.add_space(12.0);
+                    self.log_card(ui);
+                }
+            });
+        });
+    }
+
+    fn about_card(&mut self, ui: &mut egui::Ui, icons: &Icons) {
+        th::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                if let Some(t) = icons.get("logo_96") {
+                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                        t.id(),
+                        Vec2::splat(56.0),
+                    )));
+                }
+                ui.vertical(|ui| {
+                    ui.label(th::strong(tr("关于 LineFacet"), 18.0, th::INK));
+                    ui.label(th::text(
+                        format!(
+                            "{}{} · {} {}",
+                            tr("版本 "),
+                            env!("CARGO_PKG_VERSION"),
+                            std::env::consts::OS,
+                            std::env::consts::ARCH
+                        ),
+                        12.5,
+                        th::SECOND,
+                    ));
+                    ui.label(th::text(
+                        tr("本软件由戴戴的Linux强力驱动"),
+                        12.5,
+                        th::SECOND,
+                    ));
                 });
             });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if th::soft(ui, &tr("打开下载文件夹"), th::LIGHT, th::ACCENT).clicked() {
+                    open_folder(ui.ctx(), &crate::paths::downloads());
+                }
+                if th::soft(ui, &tr("打开数据文件夹"), th::LIGHT, th::ACCENT).clicked() {
+                    open_folder(ui.ctx(), &crate::paths::data_dir());
+                }
+            });
+            if !self.fonts_ok {
+                ui.label(th::text(
+                    tr("没有找到中文字体，中文可能显示为方块。请安装 Noto Sans CJK 或文泉驿字体。"),
+                    12.5,
+                    th::RED,
+                ));
+            }
+        });
+    }
+
+    fn this_computer_card(&mut self, ui: &mut egui::Ui) {
+        th::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            th::title(ui, tr("本机信息"));
+            self.device_card(ui);
+            ui.horizontal(|ui| {
+                ui.label(th::text(tr("位置"), 12.5, th::INK));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // not allowed / switched off: straight to the system's location settings
+                    if matches!(
+                        self.x.loc,
+                        crate::device::Loc::Denied | crate::device::Loc::Off
+                    ) && th::soft(ui, &tr("打开定位设置"), th::LIGHT, th::ACCENT).clicked()
+                    {
+                        crate::device::open_settings();
+                    }
+                    if !matches!(self.x.loc, crate::device::Loc::Searching)
+                        && !matches!(self.x.loc, crate::device::Loc::On(_))
+                        && th::soft(ui, &tr("重新定位"), th::LIGHT, th::ACCENT).clicked()
+                    {
+                        self.x.loc = crate::device::Loc::Searching;
+                        self.relocate();
+                    }
+                    ui.label(th::text(
+                        crate::i18n::tr_dyn(&self.x.loc.text()),
+                        12.5,
+                        th::SECOND,
+                    ));
+                });
+            });
+            ui.horizontal(|ui| {
+                if th::soft(ui, &tr("使用条款与隐私说明"), th::LIGHT, th::ACCENT).clicked()
+                {
+                    self.open_terms();
+                }
+            });
+        });
+    }
+
+    fn log_card(&mut self, ui: &mut egui::Ui) {
+        th::card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                th::title(ui, tr("运行日志"));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.log_buttons(ui);
+                    if th::soft(ui, &tr("复制"), th::LIGHT, th::ACCENT).clicked() {
+                        ui.ctx().copy_text(self.log.join("\n"));
+                        self.status = tr("已复制");
+                    }
+                });
+            });
+            egui::Frame::none()
+                .fill(th::FIELD)
+                .rounding(12.0)
+                .inner_margin(egui::Margin::same(10.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .max_height(360.0)
+                        .stick_to_bottom(true)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for line in &self.log {
+                                ui.label(RichText::new(line).monospace().size(12.0).color(th::INK));
+                            }
+                        });
+                });
         });
     }
 

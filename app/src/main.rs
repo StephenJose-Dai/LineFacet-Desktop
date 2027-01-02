@@ -46,7 +46,6 @@ mod records;
 #[cfg(feature = "gui")]
 mod sniff;
 #[cfg(feature = "gui")]
-mod sync;
 #[cfg(feature = "gui")]
 mod theme;
 #[cfg(feature = "gui")]

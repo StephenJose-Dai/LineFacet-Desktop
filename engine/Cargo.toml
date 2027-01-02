@@ -14,6 +14,7 @@ description = "LineFacet desktop softphone core: SIP, SDP, RTP, RFC 6184 H.264 a
 # Pure-Rust crypto so the engine still builds and unit-tests on any target with no system libraries.
 md-5 = "0.10"
 sha1 = "0.10"
+sha2 = "0.10"
 hmac = "0.12"
 aes = "0.8"
 ctr = "0.9"

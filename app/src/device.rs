@@ -477,7 +477,9 @@ fn read(path: &str) -> String {
 }
 
 fn powershell(cmd: &str) -> String {
-    quiet(Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", cmd]))
+    // UTF-8 out: with the console's code page (GBK on Chinese Windows) "·" and Chinese names came out as boxes
+    let cmd = format!("[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;{cmd}");
+    quiet(Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &cmd]))
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default()

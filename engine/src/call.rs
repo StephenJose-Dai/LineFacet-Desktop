@@ -26,6 +26,29 @@ const T2: u64 = 4_000;
 pub const GROUP_CONTENT_TYPE: &str = "application/vnd.linefacet.group+json";
 /// Live location sharing (docs/server/实时位置共享.md): start / update / stop, never a text message.
 pub const LOCATION_CONTENT_TYPE: &str = "application/vnd.linefacet.location+json";
+/// 未读、已读与离线消息 (server V27.01.011100, docs/server/未读已读与离线消息.md): status notices from the server
+/// and our `{"op":"read"|"cancel"|"state",…}` to `sip:messages@server`.
+pub const STATUS_CONTENT_TYPE: &str = "application/vnd.linefacet.status+json";
+
+/// The id every side computes for a message: SHA-256(Call-ID + NUL + sender extension), first 32 hex digits.
+pub fn message_id(call_id: &str, sender: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let d = Sha256::digest(format!("{call_id}\0{sender}").as_bytes());
+    d.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+/// The state the server gives a message we sent: `X-LineFacet-State` ("" = this server does not report it) and
+/// whether a device of the other side reports reads (`X-LineFacet-Receipt: 1`).
+fn message_state(msg: &Message) -> (String, bool) {
+    (
+        msg.header("X-LineFacet-State")
+            .map(|h| h.trim().to_ascii_lowercase())
+            .unwrap_or_default(),
+        msg.header("X-LineFacet-Receipt")
+            .map(|h| h.trim() == "1")
+            .unwrap_or(false),
+    )
+}
 const TIMEOUT: u64 = 32_000; // 64·T1
 /// How long the user has to answer the peer's video request (server doc: no choice in 45 s = declined).
 const VIDEO_ASK: u64 = 45_000;
@@ -104,11 +127,22 @@ pub enum Action {
         outgoing: bool,
         at: Option<u64>,
         id: String,
+        /// the message id (SHA-256 of Call-ID and sender), named in status notices
+        mid: String,
+        /// of a copy of our own message: the server's state and receipt flag ("" = not reported)
+        state: String,
+        receipt: bool,
     },
     File {
         from: String,
         info: FileInfo,
         message: String, // server message id, for de-duplication
+        /// the message id named in status notices (the server's `message`; for our own copies from the Call-ID)
+        mid: String,
+        /// a copy of a file we sent from another device: the recipient
+        to: Option<String>,
+        state: String,
+        receipt: bool,
     },
     /// The server signed this device out or refused it (403 `X-LineFacet-Devices`, or a session MESSAGE):
     /// stop renewing, show the text, sign in again only when the user asks.
@@ -121,6 +155,16 @@ pub enum Action {
         sent: bool,
         at: Option<u64>,
     },
+    /// A status notice from the server (read / expired / unsupported / cancelled), already answered 200.
+    /// `from` sent the messages, `to` received them.
+    Status {
+        state: String,
+        from: String,
+        to: String,
+        ids: Vec<String>,
+    },
+    /// The REGISTER 200 says whether this server keeps offline messages and reports 未读/已读 (`X-LineFacet-Status: 1`).
+    MessageStatus(bool),
     /// A live location update (JSON) from an extension, already answered 200.
     Location {
         from: String,
@@ -144,9 +188,18 @@ pub enum Action {
         code: u16,
         rang: bool,
     },
-    /// The settings shared by this extension's devices changed on the server (version), see
-    /// docs/server/设置同步.md. Also sent after registering when the server reports a version.
-    SettingsChanged(u64),
+    /// Every REGISTER 200: the server's settings version (`X-LineFacet-Settings: rev=N`) and the heads of
+    /// contacts/calls/messages (`X-LineFacet-Sync: contacts=12;calls=340;messages=1288`); None = not offered.
+    /// docs/server/设置同步.md, 联系人通话记录短信同步.md.
+    SyncHeads {
+        settings_rev: Option<u64>,
+        sync: Option<String>,
+    },
+    /// A result from sip:settings@ (`settings`) or a change notice from sip:sync@, already answered 200.
+    SyncNotice {
+        settings: bool,
+        body: String,
+    },
     /// A call refused by the user's rules (603 + blacklist, without ringing).
     BlockedCall {
         from: String,
@@ -163,6 +216,9 @@ pub enum Action {
     MessageResult {
         id: String,
         code: u16,
+        /// `X-LineFacet-State` / `X-LineFacet-Receipt` of the answer ("" / false when absent)
+        state: String,
+        receipt: bool,
     },
     /// Answer to a group action sent to `sip:groups@server` (server doc 群组短信): status and JSON body.
     /// 408 with an empty body = no answer.
@@ -288,6 +344,8 @@ pub struct Engine {
     video_key: Option<[u8; 30]>,
     file_service: Option<FileService>,
     accept_video_port: Option<u16>,
+    /// the Call-ID of the next text / file message (a message sent again keeps its Call-ID)
+    next_cid: Option<String>,
     /// A peer's add-video re-INVITE waiting for the user's answer, with its 180 Ringing and deadline.
     video_ask: Option<(Message, Vec<u8>, u64)>,
     device_info: String,
@@ -319,6 +377,7 @@ impl Engine {
             video_key: None,
             file_service: None,
             accept_video_port: None,
+            next_cid: None,
             video_ask: None,
             device_info: String::new(),
             invite_headers: Vec::new(),
@@ -668,6 +727,9 @@ impl Engine {
         m.set("X-LineFacet-Sent", "1");
         // server-managed groups (server doc 群组短信 §1); the 200 says what the server allows
         m.set("X-LineFacet-Groups", "1");
+        m.set("X-LineFacet-Status", "1"); // 未读/已读 and offline messages, on every renewal too
+        m.set("X-LineFacet-Settings", "1"); // settings of this extension's devices
+        m.set("X-LineFacet-Sync", "1"); // contacts, calls and messages of this extension's devices
         for (k, v) in self.register_headers.clone() {
             m.set(&k, &v);
         }
@@ -1049,12 +1111,18 @@ impl Engine {
     /// A group action (`{"op":…}` JSON) to `sip:groups@server`; the answer comes back as
     /// [`Action::GroupAnswer`] with this id.
     pub fn group_request(&mut self, body: &str) -> (String, Vec<Action>) {
-        let uri = format!("sip:groups@{}", self.acct.domain);
+        self.json_request("groups", GROUP_CONTENT_TYPE, body)
+    }
+
+    /// A JSON request to `sip:<user>@server` (groups, settings, sync…); the answer (its body too) comes back as
+    /// [`Action::GroupAnswer`] with this id.
+    pub fn json_request(&mut self, user: &str, ctype: &str, body: &str) -> (String, Vec<Action>) {
+        let uri = format!("sip:{}@{}", user, self.acct.domain);
         let call_id = token(12);
         let from = format!("<{}>;tag={}", self.aor(), token(6));
         let mut m = self.request("MESSAGE", &uri, &call_id, &from, &format!("<{uri}>"));
         m.remove("Contact");
-        m.with_body(GROUP_CONTENT_TYPE, body.as_bytes().to_vec());
+        m.with_body(ctype, body.as_bytes().to_vec());
         let acts = self.start(m, Purpose::GroupOp(call_id.clone()));
         (call_id, acts)
     }
@@ -1075,12 +1143,43 @@ impl Engine {
         self.message(target_user, LOCATION_CONTENT_TYPE, body.as_bytes().to_vec())
     }
 
+    /// A text with this Call-ID (the app keeps it with the message; sending it again uses the same one).
+    pub fn sms_cid(&mut self, target_user: &str, text: &str, cid: &str) -> (String, Vec<Action>) {
+        self.next_cid = Some(cid.to_string());
+        self.sms(target_user, text)
+    }
+
+    /// A file message with this Call-ID.
+    pub fn send_file_cid(
+        &mut self,
+        target_user: &str,
+        id: &str,
+        voice: bool,
+        cid: &str,
+    ) -> (String, Vec<Action>) {
+        self.next_cid = Some(cid.to_string());
+        self.send_file(target_user, id, voice)
+    }
+
+    /// An op (`{"op":"read","ids":[…]}` …) to the server's message status service; the answer comes back as
+    /// [`Action::MessageResult`] with this id.
+    pub fn send_status(&mut self, body: &str) -> (String, Vec<Action>) {
+        self.message("messages", STATUS_CONTENT_TYPE, body.as_bytes().to_vec())
+    }
+
     fn message(&mut self, target: &str, ctype: &str, body: Vec<u8>) -> (String, Vec<Action>) {
         let uri = format!("sip:{}@{}", target, self.acct.domain);
-        let call_id = token(12);
+        let call_id = self
+            .next_cid
+            .take()
+            .filter(|c| (8..=128).contains(&c.len()) && c.chars().all(|x| x.is_ascii_graphic()))
+            .unwrap_or_else(|| token(12));
         let from = format!("<{}>;tag={}", self.aor(), token(6));
         let mut m = self.request("MESSAGE", &uri, &call_id, &from, &format!("<{uri}>"));
         m.remove("Contact");
+        if ctype.starts_with("text/") || ctype == FILE_CONTENT_TYPE {
+            m.set("X-LineFacet-Status", "1");
+        }
         m.with_body(ctype, body);
         let acts = self.start(m, Purpose::Message(call_id.clone()));
         (call_id, acts)
@@ -1164,7 +1263,12 @@ impl Engine {
                 vec![Action::RegisterFailed(408)]
             }
             Purpose::Register { .. } => vec![Action::Unregistered],
-            Purpose::Message(id) => vec![Action::MessageResult { id, code: 408 }],
+            Purpose::Message(id) => vec![Action::MessageResult {
+                id,
+                code: 408,
+                state: String::new(),
+                receipt: false,
+            }],
             Purpose::GroupOp(id) => vec![Action::GroupAnswer {
                 id,
                 code: 408,
@@ -1309,7 +1413,15 @@ impl Engine {
             Purpose::Register { expires } => self.register_result(msg, code, expires),
             Purpose::Invite => self.invite_result(msg, code, &t),
             Purpose::ReInvite(change) => self.reinvite_result(msg, code, &t, change),
-            Purpose::Message(id) => vec![Action::MessageResult { id, code }],
+            Purpose::Message(id) => {
+                let (state, receipt) = message_state(msg);
+                vec![Action::MessageResult {
+                    id,
+                    code,
+                    state,
+                    receipt,
+                }]
+            }
             Purpose::GroupOp(id) => vec![Action::GroupAnswer {
                 id,
                 code,
@@ -1397,9 +1509,21 @@ impl Engine {
                 msg.header("X-LineFacet-Groups")
                     .map(|h| h.trim().to_string()),
             ));
-            if let Some(v) = settings_version(msg.header("X-LineFacet-Settings")) {
-                acts.push(Action::SettingsChanged(v));
-            }
+            acts.push(Action::MessageStatus(
+                msg.header("X-LineFacet-Status")
+                    .map(|h| h.trim() == "1")
+                    .unwrap_or(false),
+            ));
+            acts.push(Action::SyncHeads {
+                settings_rev: msg.header("X-LineFacet-Settings").and_then(|h| {
+                    h.split(';')
+                        .find_map(|p| p.trim().strip_prefix("rev=")?.trim().parse().ok())
+                }),
+                sync: msg
+                    .header("X-LineFacet-Sync")
+                    .map(|h| h.trim().to_string())
+                    .filter(|h| h.contains('=')),
+            });
             return acts;
         }
         self.registered = false;
@@ -1994,6 +2118,36 @@ impl Engine {
         if ctype.starts_with(LOCATION_CONTENT_TYPE) {
             return vec![ok, Action::Location { from, body }];
         }
+        if ctype.starts_with(STATUS_CONTENT_TYPE) {
+            // 未读/已读 from the server: 200, silent, never a text message
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let ids: Vec<String> = v
+                .get("ids")
+                .and_then(|r| r.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str())
+                        .filter(|x| x.len() == 32 && x.chars().all(|c| c.is_ascii_hexdigit()))
+                        .map(|x| x.to_ascii_lowercase())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let state = text("state");
+            return if ids.is_empty() || state.is_empty() {
+                vec![ok]
+            } else {
+                vec![
+                    ok,
+                    Action::Status {
+                        state,
+                        from: text("from"),
+                        to: text("to"),
+                        ids,
+                    },
+                ]
+            };
+        }
         if ctype.starts_with(GROUP_CONTENT_TYPE) {
             let sent = msg
                 .header("X-LineFacet-Sent")
@@ -2029,28 +2183,17 @@ impl Engine {
                 None => vec![ok],
             };
         }
-        if ctype.starts_with("application/vnd.linefacet.settings+json") {
-            let v = serde_json::from_str::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|v| v.get("version").and_then(|x| x.as_u64()))
-                .unwrap_or(0);
-            return vec![ok, Action::SettingsChanged(v)];
-        }
-        if ctype.starts_with(FILE_CONTENT_TYPE) {
-            return match messaging::parse_incoming(&body) {
-                Some((info, message)) => vec![
-                    ok,
-                    Action::File {
-                        from,
-                        info,
-                        message,
-                    },
-                ],
-                None => vec![ok],
-            };
-        }
-        if !ctype.is_empty() && !ctype.starts_with("text/") {
-            return vec![ok]; // other machine-to-machine content (receipts, settings…) is not a text message
+        if ctype.starts_with("application/vnd.linefacet.settings+json")
+            || ctype.starts_with("application/vnd.linefacet.sync+json")
+        {
+            // never a text message
+            return vec![
+                ok,
+                Action::SyncNotice {
+                    settings: ctype.contains("settings"),
+                    body,
+                },
+            ];
         }
         // a copy of our own message sent from another device: `X-LineFacet-Sent: to=1203` (§6)
         let sent_to = msg.header("X-LineFacet-Sent").and_then(|h| {
@@ -2058,6 +2201,41 @@ impl Engine {
                 .find_map(|p| p.trim().strip_prefix("to=").map(|t| t.trim().to_string()))
         });
         let outgoing = sent_to.is_some();
+        let call_id = msg.header("Call-ID").unwrap_or("").to_string();
+        // the message id (docs/server/未读已读与离线消息.md §2); our own copies also carry the server's state
+        let (state, receipt) = if outgoing {
+            message_state(msg)
+        } else {
+            (String::new(), false)
+        };
+        if ctype.starts_with(FILE_CONTENT_TYPE) {
+            return match messaging::parse_incoming(&body) {
+                Some((info, message)) => {
+                    let mid = if outgoing {
+                        message_id(&call_id, &self.acct.user)
+                    } else {
+                        message.to_ascii_lowercase()
+                    };
+                    vec![
+                        ok,
+                        Action::File {
+                            from,
+                            info,
+                            message,
+                            mid,
+                            to: sent_to.filter(|t| !t.is_empty()),
+                            state,
+                            receipt,
+                        },
+                    ]
+                }
+                None => vec![ok],
+            };
+        }
+        if !ctype.is_empty() && !ctype.starts_with("text/") {
+            return vec![ok]; // other machine-to-machine content (settings…) is not a text message
+        }
+        let mid = message_id(&call_id, if outgoing { &self.acct.user } else { &from });
         let id = format!("{}|{}", from, msg.header("Call-ID").unwrap_or(""));
         let at = msg
             .header("X-LineFacet-Time")
@@ -2090,6 +2268,9 @@ impl Engine {
                 outgoing,
                 at,
                 id,
+                mid,
+                state,
+                receipt,
             },
         ]
     }
@@ -2126,12 +2307,6 @@ fn crypto_like(key: &[u8; 30], peer: Option<&str>) -> String {
         Some(tag) => format!("{tag}{}", &line[line.find(' ').unwrap_or(0)..]),
         None => line,
     }
-}
-
-/// `X-LineFacet-Settings: version=12`.
-fn settings_version(h: Option<&str>) -> Option<u64> {
-    h?.split(';')
-        .find_map(|p| p.trim().strip_prefix("version=")?.trim().parse().ok())
 }
 
 /// Parameters of `X-LineFacet-Devices` after its first word: `refused;reason=limit;limit=2;type=android`.
@@ -2445,7 +2620,12 @@ mod tests {
                     active: false,
                     device: String::new()
                 },
-                Action::GroupsCaps(None)
+                Action::GroupsCaps(None),
+                Action::MessageStatus(false),
+                Action::SyncHeads {
+                    settings_rev: None,
+                    sync: None
+                }
             ]
         );
         assert_eq!(e.refresh_after_ms(), 45_000);
@@ -2476,7 +2656,12 @@ mod tests {
         assert_eq!(m2.body, "你好".as_bytes());
         assert_eq!(
             e.on_sip(&respond(&m2, "202 Accepted", "", "")),
-            vec![Action::MessageResult { id, code: 202 }]
+            vec![Action::MessageResult {
+                id,
+                code: 202,
+                state: String::new(),
+                receipt: false
+            }]
         );
     }
 
@@ -2489,7 +2674,12 @@ mod tests {
         assert_eq!(sent(&e.tick(1700)).len(), 1);
         assert_eq!(
             e.tick(40_000),
-            vec![Action::MessageResult { id, code: 408 }]
+            vec![Action::MessageResult {
+                id,
+                code: 408,
+                state: String::new(),
+                receipt: false
+            }]
         );
     }
 
@@ -2674,6 +2864,96 @@ mod tests {
     }
 
     #[test]
+    fn sync_headers_and_notices() {
+        let mut e = Engine::new(acct());
+        let acts = e.register();
+        let Action::Send(b) = &acts[0] else { panic!() };
+        let m = Message::parse(b).unwrap();
+        assert_eq!(m.header("X-LineFacet-Settings"), Some("1"));
+        assert_eq!(m.header("X-LineFacet-Sync"), Some("1"));
+        let ok = format!("SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {};tag=s\r\nCall-ID: {}\r\nCSeq: {}\r\nContact: <sip:1001@127.0.0.1:5060>;expires=60\r\nX-LineFacet-Settings: rev=12\r\nX-LineFacet-Sync: contacts=12;calls=340;messages=1288\r\nContent-Length: 0\r\n\r\n",
+            m.header("Via").unwrap(), m.header("From").unwrap(), m.header("To").unwrap(), m.header("Call-ID").unwrap(), m.header("CSeq").unwrap());
+        let acts = e.on_sip(ok.as_bytes());
+        assert!(
+            acts.contains(&Action::SyncHeads {
+                settings_rev: Some(12),
+                sync: Some("contacts=12;calls=340;messages=1288".into())
+            }),
+            "{acts:?}"
+        );
+        // a change notice is answered and never becomes a text message
+        let n = "MESSAGE sip:1001@x SIP/2.0\r\nVia: SIP/2.0/UDP s;branch=z9hG4bKs\r\nFrom: <sip:sync@NexusLink>;tag=t\r\nTo: <sip:1001@NexusLink>\r\nCall-ID: s1\r\nCSeq: 1 MESSAGE\r\nContent-Type: application/vnd.linefacet.sync+json\r\n\r\n{\"v\":1,\"event\":\"changed\",\"heads\":{\"contacts\":14}}";
+        let acts = e.on_sip(n.as_bytes());
+        assert!(
+            matches!(&acts[0], Action::Send(b) if Message::parse(b).unwrap().status() == Some(200))
+        );
+        assert!(
+            matches!(&acts[1], Action::SyncNotice { settings: false, body } if body.contains("changed"))
+        );
+        assert_eq!(acts.len(), 2);
+        let (_, acts) = e.json_request("sync", "application/vnd.linefacet.sync+json", "{}");
+        let Action::Send(b) = &acts[0] else { panic!() };
+        assert!(Message::parse(b).unwrap().start_line.contains("sip:sync@"));
+    }
+
+    #[test]
+    fn message_status_protocol() {
+        // the server document's example
+        assert_eq!(
+            message_id("abc123", "1201"),
+            "936e7826613cd02a2b273a6f05362aae"
+        );
+        let mut e = Engine::new(acct());
+        // our text carries the Status header and the Call-ID we chose; a resend uses the same one
+        let (id, acts) = e.sms_cid("1202", "你好", "CID-12345678");
+        assert_eq!(id, "CID-12345678");
+        let Action::Send(b) = &acts[0] else { panic!() };
+        let m = Message::parse(b).unwrap();
+        assert_eq!(m.header("X-LineFacet-Status"), Some("1"));
+        assert_eq!(m.header("Call-ID"), Some("CID-12345678"));
+        // the 202 with the server's state
+        let ans = format!("SIP/2.0 202 Accepted\r\nVia: {}\r\nFrom: {}\r\nTo: {};tag=s\r\nCall-ID: CID-12345678\r\nCSeq: {}\r\nX-LineFacet-State: waiting\r\nX-LineFacet-Receipt: 1\r\nContent-Length: 0\r\n\r\n",
+            m.header("Via").unwrap(), m.header("From").unwrap(), m.header("To").unwrap(), m.header("CSeq").unwrap());
+        assert_eq!(
+            e.on_sip(ans.as_bytes()),
+            vec![Action::MessageResult {
+                id: "CID-12345678".into(),
+                code: 202,
+                state: "waiting".into(),
+                receipt: true
+            }]
+        );
+        // a status notice: 200, silent
+        let n = "MESSAGE sip:1001@x SIP/2.0\r\nVia: SIP/2.0/UDP s;branch=z9hG4bKn\r\nFrom: <sip:messages@NexusLink>;tag=t\r\nTo: <sip:1001@NexusLink>\r\nCall-ID: n1\r\nCSeq: 1 MESSAGE\r\nContent-Type: application/vnd.linefacet.status+json\r\n\r\n{\"v\":1,\"state\":\"read\",\"from\":\"1001\",\"to\":\"1202\",\"ids\":[\"936E7826613CD02A2B273A6F05362AAE\",\"x\"],\"at\":1}";
+        let acts = e.on_sip(n.as_bytes());
+        assert!(
+            matches!(&acts[0], Action::Send(b) if Message::parse(b).unwrap().status() == Some(200))
+        );
+        assert_eq!(
+            acts[1],
+            Action::Status {
+                state: "read".into(),
+                from: "1001".into(),
+                to: "1202".into(),
+                ids: vec!["936e7826613cd02a2b273a6f05362aae".into()]
+            }
+        );
+        // the read report goes to sip:messages@server
+        let (_, acts) = e.send_status(r#"{"op":"read","ids":[]}"#);
+        let Action::Send(b) = &acts[0] else { panic!() };
+        let m = Message::parse(b).unwrap();
+        assert!(m.start_line.contains("sip:messages@"));
+        assert_eq!(m.header("X-LineFacet-Status"), None);
+        // a copy of a file we sent from another device: ours, with the id from the Call-ID
+        let f = "MESSAGE sip:1001@x SIP/2.0\r\nVia: SIP/2.0/UDP s;branch=z9hG4bKf\r\nFrom: <sip:1001@NexusLink>;tag=t\r\nTo: <sip:1001@NexusLink>\r\nCall-ID: F1\r\nCSeq: 1 MESSAGE\r\nX-LineFacet-Sent: to=1203\r\nX-LineFacet-State: read\r\nX-LineFacet-Receipt: 1\r\nContent-Type: application/vnd.linefacet.file+json\r\n\r\n{\"id\":\"0123456789abcdef0123456789abcdef\",\"name\":\"a.jpg\",\"kind\":\"image\",\"message\":\"M1\"}";
+        let acts = e.on_sip(f.as_bytes());
+        assert!(
+            matches!(&acts[1], Action::File { to: Some(t), mid, state, receipt: true, .. } if t == "1203" && *mid == message_id("F1", "1001") && state == "read"),
+            "{acts:?}"
+        );
+    }
+
+    #[test]
     fn duplicate_message_is_not_shown_twice() {
         let mut e = Engine::new(acct());
         let mut msg = b"MESSAGE sip:1001@NexusLink SIP/2.0\r\nVia: SIP/2.0/UDP s;branch=z9hG4bKm\r\nFrom: <sip:1002@NexusLink>;tag=t\r\nTo: <sip:1001@NexusLink>\r\nCall-ID: m1\r\nCSeq: 1 MESSAGE\r\nContent-Type: text/plain\r\n\r\n".to_vec();
@@ -2686,7 +2966,10 @@ mod tests {
                 text: "你好".into(),
                 outgoing: false,
                 at: None,
-                id: "1002|m1".into()
+                id: "1002|m1".into(),
+                mid: message_id("m1", "1002"),
+                state: String::new(),
+                receipt: false
             }
         );
         let again = e.on_sip(&msg);
@@ -2905,7 +3188,10 @@ mod tests {
                 text: "hi".into(),
                 outgoing: false,
                 at: Some(1798645017),
-                id: "1201|L1".into()
+                id: "1201|L1".into(),
+                mid: message_id("L1", "1201"),
+                state: String::new(),
+                receipt: false
             }
         );
         let copy = "MESSAGE sip:1001@x SIP/2.0\r\nVia: SIP/2.0/UDP s;branch=z9hG4bKc\r\nFrom: <sip:1001@NexusLink>;tag=t\r\nTo: <sip:1001@NexusLink>\r\nCall-ID: cp1\r\nCSeq: 1 MESSAGE\r\nX-LineFacet-Sent: to=1203\r\nX-LineFacet-Time: 1798645017\r\nContent-Type: text/plain\r\n\r\nhi";

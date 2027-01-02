@@ -19,12 +19,16 @@ use crate::records::{self, CallRec, Contact, Msg};
 
 #[path = "chat.rs"]
 mod chat;
+#[path = "datasync.rs"]
+mod datasync;
 #[path = "extras.rs"]
 mod extras;
 #[path = "location.rs"]
 mod location;
 #[path = "more.rs"]
 mod more;
+#[path = "perms.rs"]
+mod perms;
 #[path = "ui.rs"]
 mod ui;
 use crate::media::{AudioCall, Keys};
@@ -338,10 +342,16 @@ struct App {
     show_add: bool,
     ringer: Option<crate::tones::Player>,
     preview_ring: Option<(crate::tones::Player, std::time::Instant)>,
+    /// settings, contacts, calls and messages of this extension's devices (datasync.rs)
+    sync: datasync::Sync,
 }
 
 impl Default for App {
     fn default() -> Self {
+        // the records of the extension signed in last time (each extension has its own)
+        if let Some(s) = records::load_account() {
+            records::use_profile(&format!("{}@{}", s.user, s.host));
+        }
         let (account, server) = crate::account_from_env()
             .map(|(a, s)| (Some(a), s.to_string()))
             .unwrap_or((None, String::new()));
@@ -432,6 +442,7 @@ impl Default for App {
             new_chat: false,
             show_emoji: false,
             contacts: records::load_contacts(),
+            sync: datasync::Sync::new(crate::paths::data_dir()),
             contact_sel: None,
             contact_edit: Contact::default(),
             contact_search: String::new(),
@@ -533,14 +544,19 @@ impl App {
             secure: self.secure,
         };
         self.save_account();
+        self.use_extension();
         self.send(Command::Quit); // a previous worker signs out first
         self.worker = None;
         self.upgrade = None;
         self.x.reg_error.clear();
         self.x.device_limit = None;
-        let setup = self.worker_setup();
+        let mut setup = self.worker_setup();
+        if let Some(c) = self.ctx.clone() {
+            setup.wake = Some(std::sync::Arc::new(move || c.request_repaint()));
+        }
         match udp::spawn(account, addr, setup) {
             Ok(w) => {
+                self.sync.set_worker(Some(w.0.clone()));
                 self.worker = Some(w);
                 self.x.sent_location = self.x.loc.report(); // already in the first REGISTER
                 self.screen = Screen::Registering;
@@ -1023,6 +1039,7 @@ impl App {
             match e {
                 Event::Registered { files, conference } => {
                     self.x.registered = true;
+                    self.c.outbox_now = true; // messages the server never answered go at once
                     self.conf_caps = conference;
                     self.upgrade = None;
                     self.x.reg_error.clear();
@@ -1247,6 +1264,7 @@ impl App {
                     self.incoming = Some(Incoming { from, video });
                 }
                 Event::Ended(r) => {
+                    self.x.other_checked = None;
                     self.x.video_waiting = false;
                     self.x.video_retry = None;
                     self.x.video_ask = None;
@@ -1263,12 +1281,21 @@ impl App {
                     outgoing,
                     at,
                     id,
+                    mid,
+                    state,
+                    receipt,
                 } => {
                     // every device gets each message; a late or repeated delivery keeps its From + Call-ID
                     if !self.seen_msgs.insert(id) {
                         continue;
                     }
-                    let read = outgoing || (self.page == Page::Sms && self.chat_peer == from);
+                    let front = self
+                        .ctx
+                        .as_ref()
+                        .map(|c| self.foreground(c))
+                        .unwrap_or(true);
+                    let read =
+                        outgoing || (front && self.page == Page::Sms && self.chat_peer == from);
                     if !outgoing {
                         // a copy of what another of our devices sent: shown as sent, no notice or tone
                         self.note(format!("{}{from}: {text}", tr("短信 ")));
@@ -1291,6 +1318,10 @@ impl App {
                             text,
                             file: None,
                             read,
+                            mid,
+                            seen: state == "read",
+                            sstate: state,
+                            srv_receipt: receipt,
                             ..Default::default()
                         },
                     );
@@ -1300,18 +1331,35 @@ impl App {
                     from,
                     info,
                     message,
+                    mid,
+                    to,
+                    state,
+                    receipt,
                 } => {
+                    // a copy of a file we sent from another device: ours, to `to`
+                    let (from, me) = match to {
+                        Some(t) => (t, true),
+                        None => (from, false),
+                    };
                     if self.seen_msgs.insert(message) {
                         // dedup on the server message id (the server resends on reconnect)
-                        self.note(format!(
-                            "{}{from}: {} ({}, {} {})",
-                            tr("收到文件 "),
-                            info.name,
-                            info.kind,
-                            info.size,
-                            tr("字节")
-                        ));
-                        let read = self.page == Page::Sms && self.chat_peer == from;
+                        if !me {
+                            self.note(format!(
+                                "{}{from}: {} ({}, {} {})",
+                                tr("收到文件 "),
+                                info.name,
+                                info.kind,
+                                info.size,
+                                tr("字节")
+                            ));
+                        }
+                        let front = self
+                            .ctx
+                            .as_ref()
+                            .map(|c| self.foreground(c))
+                            .unwrap_or(true);
+                        let read =
+                            me || (front && self.page == Page::Sms && self.chat_peer == from);
                         let at = if info.time > 1_500_000_000 && info.time < 4_000_000_000 {
                             info.time
                         } else {
@@ -1332,16 +1380,22 @@ impl App {
                         };
                         self.messages.push(Msg {
                             peer: from.clone(),
-                            me: false,
+                            me,
                             at,
                             text: String::new(),
                             file: Some((info.id.clone(), name, info.kind.clone(), info.size)),
                             read,
+                            mid,
                             voice: info.voice,
+                            seen: state == "read",
+                            sstate: state,
+                            srv_receipt: receipt,
                             ..Default::default()
                         });
                         self.messages_dirty = true;
-                        self.received.push((from, info));
+                        if !me {
+                            self.received.push((from, info));
+                        }
                         if self.received.len() > 50 {
                             self.received.remove(0);
                         }
@@ -1364,6 +1418,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Transparent: the main window paints its own background; the tray menu's rounded corners stay see-through.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
     /// Quitting: sign out first, so calls stop coming to this computer at once (not after the binding expires).
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if self.worker.is_some() {
@@ -1426,12 +1485,17 @@ impl eframe::App for App {
             }
         }
         self.chat_frame(ctx);
+        self.receipts_and_retries();
         self.location_frame(ctx);
         self.extras_frame(ctx);
 
-        // Event-driven wake: poll the worker a few times a second while connected (keeps idle CPU low).
+        // The worker wakes the window when something arrives; a slow tick is kept for timers only.
         if self.worker.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(150));
+            ctx.request_repaint_after(Duration::from_millis(if self.ctx.is_some() {
+                1000
+            } else {
+                150
+            }));
         }
     }
 }

@@ -20,6 +20,7 @@ pub struct ExtrasX {
     pub close_ask: Option<bool>,
     /// the window is closed to the tray
     pub in_tray: bool,
+    pub ip_checked: Option<std::time::Instant>,
     faces: RefCell<HashMap<String, Option<egui::TextureHandle>>>,
     /// Which list is in "choose" mode (0 calls, 1 messages, 2 contacts) and what is chosen.
     pub managing: Option<u8>,
@@ -43,7 +44,7 @@ pub struct ExtrasX {
     autostart: Option<bool>,
 }
 
-fn avatars_dir() -> PathBuf {
+pub(super) fn avatars_dir() -> PathBuf {
     let d = crate::paths::data_dir().join("avatars");
     let _ = std::fs::create_dir_all(&d);
     d
@@ -397,6 +398,7 @@ impl App {
                 if self.screen == Screen::Ready {
                     match other {
                         Action::Dial => self.page = Page::Dial,
+                        Action::Calls => self.page = Page::Calls,
                         Action::Messages => self.page = Page::Sms,
                         Action::Contacts => self.page = Page::Contacts,
                         Action::Settings => self.page = Page::Settings,
@@ -495,6 +497,18 @@ impl App {
     }
 
     pub(super) fn extras_frame(&mut self, ctx: &egui::Context) {
+        // "another device is in a call": register again every 30 s so the banner goes when that call is over
+        if self.x.other_call.is_some()
+            && !self.in_call
+            && self
+                .x
+                .other_checked
+                .map(|t| t.elapsed().as_secs() >= 30)
+                .unwrap_or(true)
+        {
+            self.x.other_checked = Some(std::time::Instant::now());
+            self.send(Command::Register);
+        }
         if !self.e.start_hidden_done {
             self.e.start_hidden_done = true;
             if std::env::args().any(|a| a == "--minimized") {
@@ -508,6 +522,30 @@ impl App {
         #[cfg(windows)]
         if let Some(t) = &self.e.tray {
             crate::tray::menu_viewport(ctx, t, title.clone());
+        }
+        // what the tray menu shows: extension, address, online, missed calls, unread messages
+        if let Some(t) = &self.e.tray {
+            let (missed, unread) = (self.missed_count(), self.unread_count());
+            let mut i = t.info.lock().unwrap();
+            i.extension = if self.screen == Screen::Ready {
+                self.own()
+            } else {
+                String::new()
+            };
+            i.online = self.x.registered && self.screen == Screen::Ready;
+            i.status = self.status.clone();
+            i.missed = missed;
+            i.unread = unread;
+            if i.ip.is_empty()
+                || self
+                    .e
+                    .ip_checked
+                    .map(|t| t.elapsed().as_secs() > 60)
+                    .unwrap_or(true)
+            {
+                self.e.ip_checked = Some(std::time::Instant::now());
+                i.ip = lan_ip(&self.server, self.port.trim().parse().unwrap_or(5060));
+            }
         }
         let acts = self.e.tray.as_ref().map(|t| t.take()).unwrap_or_default();
         for a in acts {
@@ -590,7 +628,7 @@ impl App {
                 });
             });
         if done {
-            records::save_contacts(&self.contacts);
+            self.save_contacts_synced();
             self.editing = false;
             self.e.merge = None;
         }
@@ -964,14 +1002,40 @@ impl App {
                     "https://dh.daishenghui.club",
                 ),
             ] {
-                ui.horizontal(|ui| {
-                    ui.label(th::text(tr(what), 13.0, th::INK));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.link(label).clicked() {
-                            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                        }
-                    });
-                });
+                // just the name, like the phone: a click opens it (no address shown)
+                let _ = label;
+                let r = egui::Frame::none()
+                    .fill(th::FIELD)
+                    .rounding(12.0)
+                    .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(th::text(tr(what), 13.5, th::INK));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let (c, _) = ui.allocate_exact_size(
+                                    egui::vec2(16.0, 16.0),
+                                    egui::Sense::hover(),
+                                );
+                                let (p, st) = (c.center(), egui::Stroke::new(1.8_f32, th::SECOND));
+                                ui.painter().line_segment(
+                                    [p + egui::vec2(-3.0, -5.0), p + egui::vec2(2.0, 0.0)],
+                                    st,
+                                );
+                                ui.painter().line_segment(
+                                    [p + egui::vec2(2.0, 0.0), p + egui::vec2(-3.0, 5.0)],
+                                    st,
+                                );
+                            });
+                        });
+                    })
+                    .response
+                    .interact(egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if r.clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+                ui.add_space(6.0);
             }
             ui.add_space(6.0);
             th::title(ui, tr("扫码关注"));
@@ -1148,4 +1212,29 @@ mod tests {
         assert_eq!(super::human(0), "0 KB");
         assert_eq!(super::human(3 << 20), "3.0 MB");
     }
+}
+
+/// This computer's address on the way to the server (no packet is sent).
+fn lan_ip(server: &str, port: u16) -> String {
+    let target = format!(
+        "{}:{}",
+        if server.is_empty() {
+            "223.5.5.5"
+        } else {
+            server
+        },
+        if port == 0 { 5060 } else { port }
+    );
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            use std::net::ToSocketAddrs;
+            let a = target
+                .to_socket_addrs()?
+                .next()
+                .ok_or_else(|| std::io::Error::other("no address"))?;
+            s.connect(a)?;
+            s.local_addr()
+        })
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default()
 }

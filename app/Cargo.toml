@@ -18,6 +18,7 @@ default = []
 gui = ["dep:eframe", "dep:egui", "dep:cpal", "dep:nokhwa", "dep:openh264", "dep:hound", "dep:ureq", "dep:rfd", "dep:serde_json", "dep:image", "dep:aes", "dep:ctr", "dep:hmac", "dep:sha1", "dep:getrandom", "dep:base64", "dep:aes-gcm", "dep:sha2", "dep:symphonia", "dep:tray-icon", "dep:mp4", "dep:gtk", "dep:zbus", "dep:windows"]
 
 [dependencies]
+md-5 = "0.10"
 linefacet-engine = { path = "../engine" }
 eframe = { version = "0.29", optional = true }
 egui = { version = "0.29", optional = true }
@@ -29,7 +30,7 @@ hound = { version = "3.5", optional = true }
 ureq = { version = "2", optional = true }
 rfd = { version = "0.14", optional = true }
 # decoding MP3 / M4A (AAC) / WAV: recordings in MP3, voice and audio messages from phones, imported ringtones
-symphonia = { version = "0.5", optional = true, default-features = false, features = ["mp3", "aac", "isomp4", "wav", "pcm", "adpcm"] }
+symphonia = { version = "0.5", optional = true, default-features = false, features = ["mp3", "aac", "isomp4", "wav", "pcm", "adpcm", "ogg", "vorbis", "flac", "mkv", "alac"] }
 serde_json = { version = "1", optional = true }
 # saved password / voicemail token, encrypted at rest (vault.rs)
 aes = { version = "0.8", optional = true }
@@ -54,7 +55,7 @@ zbus = { version = "4", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # system location (Windows.Devices.Geolocation) and showing the window again from the tray
-windows = { version = "0.58", optional = true, features = ["Devices_Geolocation", "Foundation", "Win32_Foundation", "Win32_System_WinRT", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.58", optional = true, features = ["Devices_Geolocation", "Foundation", "Win32_Foundation", "Win32_System_WinRT", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi"] }
 
 # Windows on ARM: many devices only ship OpenGL 1.1 by default, so draw with wgpu (Direct3D 12) there.
 [target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]

@@ -39,6 +39,11 @@ pub enum Event {
         at: Option<u64>,
         /// From + Call-ID, for de-duplication across deliveries
         id: String,
+        /// the message id named in status notices
+        mid: String,
+        /// of a copy of our own message: the server's state and receipt flag
+        state: String,
+        receipt: bool,
     },
     /// Live location (JSON) from an extension.
     Location {
@@ -66,11 +71,27 @@ pub enum Event {
         from: String,
         info: FileInfo,
         message: String,
+        mid: String,
+        /// a copy of a file we sent from another device: the recipient
+        to: Option<String>,
+        state: String,
+        receipt: bool,
     },
-    /// The final answer to a message we sent (2xx = accepted by the server).
+    /// A status notice from the server (read / expired / unsupported / cancelled).
+    Status {
+        state: String,
+        from: String,
+        to: String,
+        ids: Vec<String>,
+    },
+    /// Whether this server keeps offline messages and reports 未读/已读.
+    MessageStatus(bool),
+    /// The final answer to a message we sent (2xx = accepted by the server), with its state.
     MessageResult {
         id: String,
         code: u16,
+        state: String,
+        receipt: bool,
     },
     GroupAnswer {
         id: String,
@@ -102,7 +123,14 @@ pub enum Event {
         why: String,
     },
     /// Shared settings changed on the server (version): fetch them.
-    SettingsChanged(u64),
+    SyncHeads {
+        settings_rev: Option<u64>,
+        sync: Option<String>,
+    },
+    SyncNotice {
+        settings: bool,
+        body: String,
+    },
     /// Our call failed with this code (see `call::outcome` for the spoken prompt).
     Failed {
         code: u16,
@@ -187,12 +215,18 @@ impl<S: PacketSink> Driver<S> {
                     outgoing,
                     at,
                     id,
+                    mid,
+                    state,
+                    receipt,
                 } => Event::Sms {
                     from,
                     text,
                     outgoing,
                     at,
                     id,
+                    mid,
+                    state,
+                    receipt,
                 },
                 Action::OtherDeviceCall { active, device } => {
                     Event::OtherDeviceCall { active, device }
@@ -211,7 +245,8 @@ impl<S: PacketSink> Driver<S> {
                 },
                 Action::Location { from, body } => Event::Location { from, body },
                 Action::Failed { code, rang } => Event::Failed { code, rang },
-                Action::SettingsChanged(v) => Event::SettingsChanged(v),
+                Action::SyncHeads { settings_rev, sync } => Event::SyncHeads { settings_rev, sync },
+                Action::SyncNotice { settings, body } => Event::SyncNotice { settings, body },
                 Action::BlockedCall { from, why } => Event::BlockedCall { from, why },
                 Action::BlockedSms { from, text, why } => Event::BlockedSms { from, text, why },
                 Action::DeviceLimit(t) => {
@@ -222,12 +257,42 @@ impl<S: PacketSink> Driver<S> {
                     from,
                     info,
                     message,
+                    mid,
+                    to,
+                    state,
+                    receipt,
                 } => Event::File {
                     from,
                     info,
                     message,
+                    mid,
+                    to,
+                    state,
+                    receipt,
                 },
-                Action::MessageResult { id, code } => Event::MessageResult { id, code },
+                Action::Status {
+                    state,
+                    from,
+                    to,
+                    ids,
+                } => Event::Status {
+                    state,
+                    from,
+                    to,
+                    ids,
+                },
+                Action::MessageStatus(b) => Event::MessageStatus(b),
+                Action::MessageResult {
+                    id,
+                    code,
+                    state,
+                    receipt,
+                } => Event::MessageResult {
+                    id,
+                    code,
+                    state,
+                    receipt,
+                },
                 Action::GroupAnswer { id, code, body } => Event::GroupAnswer { id, code, body },
                 Action::GroupsCaps(c) => Event::GroupsCaps(c),
                 Action::Conference(i) => Event::Conference(i),
@@ -341,9 +406,36 @@ impl<S: PacketSink> Driver<S> {
         id
     }
 
+    /// A JSON request to sip:<user>@server; the answer comes back in [`Event::GroupAnswer`] with this id.
+    pub fn json_request(&mut self, user: &str, ctype: &str, body: &str) -> String {
+        let (id, a) = self.engine.json_request(user, ctype, body);
+        self.run(a);
+        id
+    }
+
     /// A group action to sip:groups@server; the answer comes back in [`Event::GroupAnswer`] with this id.
     pub fn group_request(&mut self, body: &str) -> String {
         let (id, a) = self.engine.group_request(body);
+        self.run(a);
+        id
+    }
+
+    /// A text with this Call-ID (sent again with the same one).
+    pub fn sms_cid(&mut self, target: &str, text: &str, cid: &str) -> String {
+        let (id, a) = self.engine.sms_cid(target, text, cid);
+        self.run(a);
+        id
+    }
+
+    pub fn send_file_cid(&mut self, target: &str, id: &str, voice: bool, cid: &str) -> String {
+        let (i, a) = self.engine.send_file_cid(target, id, voice, cid);
+        self.run(a);
+        i
+    }
+
+    /// An op for the server's message status service (`{"op":"read","ids":[…]}`).
+    pub fn send_status(&mut self, body: &str) -> String {
+        let (id, a) = self.engine.send_status(body);
         self.run(a);
         id
     }
@@ -539,6 +631,20 @@ mod tests {
         let ev = d.on_packet(&answer_to(&re, "488 Not Acceptable Here", "", ""));
         assert_eq!(ev, vec![Event::ReinviteRefused(488)]);
         assert!(d.busy());
+    }
+
+    #[test]
+    fn phone_video_request_asks_the_user() {
+        // the exact re-INVITE body the Android client sends when a voice call asks for video
+        let mut d = registered(false);
+        d.set_accept_video_port(Some(40002));
+        let inv = connected_call(&mut d, "1202");
+        let call_id = inv.header("Call-ID").unwrap();
+        let body = "v=0\r\no=NexusLink o1 2 IN IP4 10.0.0.9\r\ns=NexusLink call\r\nc=IN IP4 10.0.0.9\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=ptime:20\r\na=sendrecv\r\na=rtcp:40001\r\nm=video 40002 RTP/AVP 96\r\nc=IN IP4 10.0.0.9\r\nb=AS:1500\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 profile-level-id=42e01f;packetization-mode=1\r\na=rtcp-fb:96 nack pli\r\na=rtcp-fb:96 ccm fir\r\na=rtcp:40003\r\na=sendrecv\r\n";
+        let reinv = format!("INVITE sip:1001@192.168.1.20:5080 SIP/2.0\r\nVia: SIP/2.0/UDP s;branch=z9hG4bKp\r\nFrom: <sip:1202@NexusLink>;tag=srv\r\nTo: {}\r\nCall-ID: {call_id}\r\nCSeq: 9 INVITE\r\n{SDP_CT}\r\n{body}", inv.header("From").unwrap());
+        let ev = d.on_packet(reinv.as_bytes());
+        assert!(ev.contains(&Event::VideoRequest), "{ev:?}");
+        assert_eq!(last(&d).status(), Some(180));
     }
 
     #[test]
@@ -806,7 +912,12 @@ mod tests {
         let m = last(&d);
         assert_eq!(
             d.on_packet(&answer_to(&m, "200 OK", "", "")),
-            vec![Event::MessageResult { id, code: 200 }]
+            vec![Event::MessageResult {
+                id,
+                code: 200,
+                state: String::new(),
+                receipt: false
+            }]
         );
         d.unregister();
         let u = last(&d);

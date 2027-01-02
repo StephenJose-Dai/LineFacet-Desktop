@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 /// Raise when assets/terms.txt changes in an important way: everybody is asked again (same rule as Android).
-pub const TERMS_VERSION: u32 = 11;
+pub const TERMS_VERSION: u32 = 12;
 const TERMS: &str = include_str!("../assets/terms.txt");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -23,6 +23,8 @@ pub enum Sub {
     Voicemail,
     Recordings,
     Terms,
+    /// 关于 LineFacet: update, author, this computer, log (from 设置, like the phone)
+    About,
 }
 
 #[derive(Clone, Debug)]
@@ -37,10 +39,17 @@ pub struct Blocked {
 pub struct Extra {
     pub prefs: Prefs,
     pub terms_ok: bool,
+    /// 授权检查: the last check (filled by a thread), when it started, and whether all was allowed in this run
+    pub perms: Arc<Mutex<Option<super::perms::State>>>,
+    pub perms_at: Option<Instant>,
+    pub perms_ok: bool,
+    pub perms_shown: Option<Instant>,
     pub reg_error: String,
     pub device_limit: Option<String>,
     /// Another device of this extension is in a call (its name, "" = unknown): no dialling but emergency.
     pub other_call: Option<String>,
+    /// when the server was last asked again about that (every 30 s while it lasts, and after our own call)
+    pub other_checked: Option<std::time::Instant>,
     /// The user chose to quit (not just to close the window, which may keep LineFacet online).
     pub quitting: bool,
     /// The peer asked for video at this moment (the engine declines by itself after 25 s).
@@ -98,9 +107,6 @@ pub struct Extra {
     // recordings page
     pub rec_clip: Option<(std::path::PathBuf, crate::tones::Clip)>,
     // settings sync / update
-    sync_result: Arc<Mutex<Option<crate::sync::Outcome>>>,
-    sync_busy: Arc<AtomicBool>,
-    sync_due: Option<Instant>,
     pub sync_note: String,
     pub update: Arc<Mutex<crate::updater::State>>,
     update_checked: bool,
@@ -178,9 +184,14 @@ impl Default for Extra {
         Extra {
             prefs,
             terms_ok,
+            perms: Arc::new(Mutex::new(None)),
+            perms_at: None,
+            perms_ok: false,
+            perms_shown: None,
             reg_error: String::new(),
             device_limit: None,
             other_call: None,
+            other_checked: None,
             quitting: false,
             video_ask: None,
             video_waiting: false,
@@ -225,9 +236,6 @@ impl Default for Extra {
             vm_clip: None,
             vm_seen_gen: 0,
             rec_clip: None,
-            sync_result: Default::default(),
-            sync_busy: Default::default(),
-            sync_due: None,
             sync_note: String::new(),
             update: Default::default(),
             update_checked: false,
@@ -306,6 +314,7 @@ impl App {
             register_headers: self.x.register_headers(),
             invite_headers: self.x.invite_headers(),
             rules: self.rules_with_contacts(),
+            wake: None,
         }
     }
 
@@ -331,7 +340,6 @@ impl App {
             self.x.guide = Some(0); // first start and the first start after every update
             self.page = Page::Dial;
         }
-        self.x.sync_due = Some(Instant::now());
         self.start_voicemail();
         if !self.x.update_checked && !self.in_call {
             self.x.update_checked = true;
@@ -539,19 +547,98 @@ impl App {
 
     pub(super) fn more_event(&mut self, e: Event) {
         match e {
-            Event::MessageResult { id, code } => {
+            Event::MessageResult {
+                id,
+                code,
+                state,
+                receipt,
+            } => {
+                // a read report (op read): what the server did not take is reported again
+                if let Some(ids) = self.c.read_batches.remove(&id) {
+                    if code != 200 {
+                        for m in self
+                            .messages
+                            .iter_mut()
+                            .filter(|m| !m.me && ids.contains(&m.mid))
+                        {
+                            m.receipt = false;
+                        }
+                        self.c.receipts_at = records::unix_now() + 60; // not at once: try again in a minute
+                    }
+                    return;
+                }
                 if let Some(m) = self
                     .messages
                     .iter_mut()
                     .rev()
                     .find(|m| m.tag == id && !id.is_empty())
                 {
-                    m.state = if (200..300).contains(&code) { 0 } else { 2 };
+                    // docs/server/未读已读与离线消息.md §3–4: 2xx = the server has it (it keeps offline messages);
+                    // no answer / 408 / 5xx = kept here and sent again with the same Call-ID
                     m.tag.clear();
+                    if (200..300).contains(&code) {
+                        m.state = 0;
+                        m.note.clear();
+                        if !state.is_empty() && !m.seen {
+                            m.seen = state == "read";
+                            m.sstate = state;
+                            m.srv_receipt = receipt;
+                        }
+                    } else if matches!(code, 408 | 500 | 502 | 503 | 504) && !m.cid.is_empty() {
+                        m.state = 3;
+                    } else {
+                        m.state = 2;
+                        m.note = match code {
+                            410 => tr("发送失败：已取消或对方分机已删除"),
+                            415 => tr("发送失败：对方的客户端不能接收"),
+                            480 => tr("发送失败：对方分机不存在或已停用"),
+                            _ => String::new(),
+                        };
+                        self.note(format!("{}{code}", tr("短信未送达 ")));
+                    }
                     self.messages_dirty = true;
-                }
-                if !(200..300).contains(&code) {
+                } else if !(200..300).contains(&code) && code != 408 {
                     self.note(format!("{}{code}", tr("短信未送达 ")));
+                }
+            }
+            Event::MessageStatus(ok) => self.c.status_ok = ok,
+            Event::Status {
+                state,
+                from,
+                to,
+                ids,
+            } => {
+                // read: ours was read (from = us), or we read it on another device (to = us: read here too, not
+                // reported again); expired / unsupported / cancelled: ours was not sent
+                let me = self.user.trim().to_string();
+                let mut hit = false;
+                for m in self.messages.iter_mut().filter(|m| ids.contains(&m.mid)) {
+                    match state.as_str() {
+                        "read" if m.me && from == me && !m.seen => {
+                            m.seen = true;
+                            m.sstate = state.clone();
+                            hit = true;
+                        }
+                        "read" if !m.me && to == me && !m.read => {
+                            m.read = true;
+                            m.receipt = true;
+                            hit = true;
+                        }
+                        "expired" | "unsupported" | "cancelled" if m.me && !m.seen => {
+                            m.state = 2;
+                            m.sstate = state.clone();
+                            m.note = match state.as_str() {
+                                "expired" => tr("发送失败：对方分机已删除"),
+                                "unsupported" => tr("发送失败：对方的客户端不能接收"),
+                                _ => tr("已在另一台设备上取消发送"),
+                            };
+                            hit = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if hit {
+                    self.messages_dirty = true;
                 }
             }
             Event::GroupAnswer { id, code, body } => self.on_group_answer(&id, code, &body),
@@ -668,9 +755,14 @@ impl App {
                     self.x.failed_until = Some(Instant::now() + Duration::from_secs(6));
                 }
             }
-            Event::SettingsChanged(v) => {
-                if v != self.x.prefs.version {
-                    self.x.sync_due = Some(Instant::now());
+            Event::SyncHeads { settings_rev, sync } => {
+                self.sync.on_register(settings_rev, sync.as_deref())
+            }
+            Event::SyncNotice { settings, body } => {
+                if settings {
+                    self.sync.settings_notice(&body)
+                } else {
+                    self.sync.sync_notice(&body)
                 }
             }
             Event::Unregistered => self.x.registered = false,
@@ -689,11 +781,11 @@ impl App {
     /// A setting the user changed: keep it, tell the other devices, follow it here.
     pub(super) fn prefs_changed(&mut self) {
         self.x.prefs.touch();
-        self.x.sync_due = Some(Instant::now() + Duration::from_secs(2));
+        self.push_settings();
         self.push_rules();
     }
 
-    fn apply_prefs_here(&mut self) {
+    pub(super) fn apply_prefs_here(&mut self) {
         self.record = self.x.prefs.auto_record;
         self.secure = self.x.prefs.secure;
         if self.lang_pref != self.x.prefs.lang {
@@ -775,6 +867,7 @@ impl App {
         // (do not wait for the location for more than a few seconds: it may take long or never come)
         if !self.x.auto_login_tried
             && self.x.terms_ok
+            && self.x.perms_ok
             && (self.x.loc != Loc::Searching || self.x.started.elapsed().as_secs() >= 6)
         {
             self.x.auto_login_tried = true;
@@ -787,61 +880,8 @@ impl App {
                 self.connect();
             }
         }
-        // settings sync
-        if let Some(due) = self.x.sync_due {
-            if Instant::now() >= due
-                && self.screen == Screen::Ready
-                && !self.x.sync_busy.load(Ordering::SeqCst)
-            {
-                self.x.sync_due = None;
-                if let Some(base) = self.file_base.clone() {
-                    self.x.sync_busy.store(true, Ordering::SeqCst);
-                    let (user, pass, prefs) = (
-                        self.user.trim().to_string(),
-                        self.pass.clone(),
-                        self.x.prefs.clone(),
-                    );
-                    let (slot, busy) = (self.x.sync_result.clone(), self.x.sync_busy.clone());
-                    std::thread::spawn(move || {
-                        let r = crate::sync::round(&base, &user, &pass, &prefs);
-                        *slot.lock().unwrap() = Some(r);
-                        busy.store(false, Ordering::SeqCst);
-                    });
-                }
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(500));
-            }
-        }
-        let outcome = self.x.sync_result.lock().unwrap().take();
-        match outcome {
-            Some(crate::sync::Outcome::Take {
-                version,
-                updated_at,
-                settings,
-            }) => {
-                self.x.prefs.apply_synced(&settings);
-                self.x.prefs.version = version;
-                self.x.prefs.changed_at = updated_at;
-                self.x.prefs.save();
-                self.apply_prefs_here();
-                self.x.sync_note = tr("已同步其他设备的设置");
-                self.note(self.x.sync_note.clone());
-            }
-            Some(crate::sync::Outcome::Sent(v)) => {
-                self.x.prefs.version = v;
-                self.x.prefs.save();
-                self.x.sync_note = tr("设置已同步到其他设备");
-            }
-            Some(crate::sync::Outcome::Failed(e)) => {
-                self.x.sync_note = format!("{}{e}", tr("设置同步失败："));
-            }
-            Some(crate::sync::Outcome::Same) => {
-                if self.x.sync_note.is_empty() {
-                    self.x.sync_note = tr("设置已是最新");
-                }
-            }
-            None => {}
-        }
+        // settings, contacts, calls and messages from this extension's other devices
+        self.sync_frame();
         // voicemail: new ones show a notice
         if let Some(vm) = self.x.vm.as_ref().map(|v| v.handle()) {
             let (fresh, gen) = {
@@ -1167,11 +1207,149 @@ impl App {
             return true;
         }
         self.x.start_reports();
+        // location switched off later: back to the check (only before signing in, never in the middle of work)
         if self.screen == Screen::Login && !self.x.loc.usable() {
-            self.location_page(ctx);
-            return true;
+            self.x.perms_ok = false;
+        }
+        if !self.x.perms_ok {
+            return self.perms_page(ctx);
         }
         false
+    }
+
+    /// Checks again in a thread (every 2 s while the page shows); `grant` first switches everything on (同意).
+    fn recheck_perms(&mut self, ctx: &egui::Context, grant: bool) {
+        self.x.perms_at = Some(Instant::now());
+        let (slot, usable, c) = (self.x.perms.clone(), self.x.loc.usable(), ctx.clone());
+        std::thread::spawn(move || {
+            if grant {
+                super::perms::grant_all();
+            }
+            *slot.lock().unwrap() = Some(super::perms::check(usable));
+            c.request_repaint();
+        });
+    }
+
+    /// 授权检查 (like the phone): every permission with its state; the login page opens when all are allowed.
+    fn perms_page(&mut self, ctx: &egui::Context) -> bool {
+        use super::perms::{Kind, ALL};
+        if self
+            .x
+            .perms_at
+            .map(|t| t.elapsed() > Duration::from_secs(2))
+            .unwrap_or(true)
+        {
+            self.recheck_perms(ctx, false);
+        }
+        ctx.request_repaint_after(Duration::from_millis(500));
+        let state = self.x.perms.lock().unwrap().clone();
+        let shown = *self.x.perms_shown.get_or_insert_with(Instant::now);
+        let Some(state) = state else {
+            // the first check takes a moment: no page flashing up when all is allowed anyway
+            if shown.elapsed() > Duration::from_millis(900) {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none())
+                    .show(ctx, |ui| {
+                        ui.centered_and_justified(|ui| {
+                            ui.label(th::text(tr("正在检查授权…"), 14.0, th::SECOND));
+                        });
+                    });
+            }
+            return true;
+        };
+        if state.all() {
+            self.x.perms_ok = true;
+            return false;
+        }
+        let mut grant = false;
+        egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                th::centered(ui, 560.0, |ui| {
+                    ui.add_space(40.0);
+                    th::card(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        th::title(ui, tr("授权检查"));
+                        ui.label(th::text(
+                            tr("LineFacet 需要下面这些权限才能正常通话和收发消息。全部授权后才能登录。"),
+                            13.0,
+                            th::SECOND,
+                        ));
+                        ui.add_space(10.0);
+                        for k in ALL {
+                            let ok = state.ok(k);
+                            egui::Frame::none()
+                                .fill(egui::Color32::WHITE)
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    if ok {
+                                        egui::Color32::from_rgb(0xdc, 0xef, 0xe3)
+                                    } else {
+                                        egui::Color32::from_rgb(0xf6, 0xd3, 0xd4)
+                                    },
+                                ))
+                                .rounding(14.0)
+                                .inner_margin(egui::Margin::symmetric(14.0, 10.0))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(th::strong(tr(k.name()), 15.0, th::INK));
+                                            let why = if !ok && state.machine_off.contains(&k) {
+                                                tr("这台电脑关闭了这项权限，需要管理员在系统设置里打开")
+                                            } else if !ok && k == Kind::Location && !self.x.loc.usable() {
+                                                crate::i18n::tr_dyn(&self.x.loc.text())
+                                            } else {
+                                                tr(k.why())
+                                            };
+                                            ui.add(egui::Label::new(th::text(why, 12.0, th::SECOND)).wrap());
+                                        });
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            if ok {
+                                                ui.label(th::strong(tr("已授权"), 13.0, th::GREEN));
+                                            } else {
+                                                if th::soft(ui, &tr("去设置"), th::LIGHT, th::ACCENT).clicked() {
+                                                    super::perms::open_settings(k);
+                                                }
+                                                ui.label(th::strong(tr("未授权"), 13.0, th::RED));
+                                            }
+                                        });
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+                        let miss: Vec<String> = state.missing().iter().map(|k| tr(k.name())).collect();
+                        ui.add_space(4.0);
+                        ui.label(th::text(
+                            format!(
+                                "{}{}{}",
+                                tr("还没有授权："),
+                                miss.join("、"),
+                                tr("。必须全部授权后才能进行下一步；在系统设置里打开后，这里会自动检查。")
+                            ),
+                            12.5,
+                            th::RED,
+                        ));
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if th::soft(ui, &tr("退出"), th::LIGHT, th::ACCENT).clicked() {
+                                self.x.quitting = true;
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            if th::primary(ui, &tr("一键授权"), true, 160.0).clicked() {
+                                grant = true;
+                            }
+                        });
+                    });
+                });
+            });
+        });
+        if grant {
+            if let Some(l) = &self.x.locator {
+                l.refresh();
+            }
+            self.recheck_perms(ctx, true);
+        }
+        true
     }
 
     fn terms_page(&mut self, ctx: &egui::Context, reading: bool) {
@@ -1223,45 +1401,16 @@ impl App {
                                 let _ = std::fs::write(terms_file(), TERMS_VERSION.to_string());
                                 self.x.terms_ok = true;
                                 self.x.start_reports();
+                                // 同意 allows everything; the check page then verifies what Windows really allows
+                                self.x.perms_ok = false;
+                                self.x.perms_shown = None;
+                                *self.x.perms.lock().unwrap() = None;
+                                self.recheck_perms(ui.ctx(), true);
                             }
                         });
                     });
                 });
             });
-    }
-
-    fn location_page(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add_space(70.0);
-                ui.allocate_ui(Vec2::new(460.0f32.min(ui.available_width()), 0.0), |ui| {
-                    th::card(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        th::title(ui, tr("需要使用位置"));
-                        ui.label(th::text(crate::i18n::tr_dyn(&self.x.loc.text()), 14.0, th::RED));
-                        ui.add_space(4.0);
-                        ui.label(th::text(
-                            tr("和手机版一样，LineFacet 必须允许使用位置并保持定位服务开启才能使用。Windows：设置 > 隐私和安全性 > 位置，打开“定位服务”和“允许桌面应用访问你的位置”。"),
-                            13.0,
-                            th::SECOND,
-                        ));
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if th::primary(ui, &tr("打开位置设置"), true, 140.0).clicked() {
-                                crate::device::open_settings();
-                            }
-                            if th::soft(ui, &tr("重新检测"), th::LIGHT, th::ACCENT).clicked() {
-                                if let Some(l) = &self.x.locator {
-                                    l.refresh();
-                                }
-                                self.x.loc = Loc::Searching;
-                            }
-                        });
-                    });
-                });
-            });
-        });
-        ctx.request_repaint_after(Duration::from_secs(2));
     }
 
     // ------------------------------------------------------------ settings
@@ -1369,216 +1518,247 @@ impl App {
                 let ctx = ui.ctx().clone();
                 return self.terms_page(&ctx, true);
             }
+            Sub::About => {
+                let icons = self.icons.clone().expect("icons");
+                return self.about_page(ui, &icons);
+            }
             Sub::None => {}
         }
         egui::ScrollArea::vertical().show(ui, |ui| {
-            th::card(ui, |ui| {
-                ui.set_width(ui.available_width());
-                th::title(ui, tr("账号"));
-                ui.horizontal(|ui| {
-                    th::avatar(ui, &self.own(), 44.0);
-                    ui.vertical(|ui| {
-                        ui.label(th::strong(
-                            format!("{} {}", tr("分机"), self.own()),
-                            15.0,
-                            th::INK,
-                        ));
-                        ui.label(th::text(
-                            format!("{}:{} · {}", self.server, self.port, self.domain),
-                            12.5,
-                            th::SECOND,
-                        ));
+            th::centered(ui, 860.0, |ui| {
+                th::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    th::title(ui, tr("账号"));
+                    ui.horizontal(|ui| {
+                        th::avatar(ui, &self.own(), 44.0);
+                        ui.vertical(|ui| {
+                            ui.label(th::strong(
+                                format!("{} {}", tr("分机"), self.own()),
+                                15.0,
+                                th::INK,
+                            ));
+                            ui.label(th::text(
+                                format!("{}:{} · {}", self.server, self.port, self.domain),
+                                12.5,
+                                th::SECOND,
+                            ));
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if th::soft(ui, &tr("退出登录"), th::LIGHT, th::RED).clicked() {
+                                self.sign_out();
+                            }
+                        });
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if th::soft(ui, &tr("退出登录"), th::LIGHT, th::RED).clicked() {
-                            self.sign_out();
+                    if !self.x.sync_note.is_empty() {
+                        ui.label(th::text(&self.x.sync_note, 12.0, th::SECOND));
+                    }
+                });
+                ui.add_space(12.0);
+                th::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    th::title(ui, tr("铃声与提示音"));
+                    let p = &mut self.x.prefs;
+                    let mut changed = false;
+                    let mut preview: Option<(Kind, String)> = None;
+                    egui::Grid::new("tones")
+                        .num_columns(3)
+                        .spacing([12.0, 8.0])
+                        .show(ui, |ui| {
+                            for (label, kind) in [
+                                (tr("来电铃声"), Kind::Ring),
+                                (tr("短信提示音"), Kind::Sms),
+                                (tr("等待音"), Kind::Wait),
+                            ] {
+                                let v = match kind {
+                                    Kind::Ring => &mut p.ring,
+                                    Kind::Sms => &mut p.sms_tone,
+                                    Kind::Wait => &mut p.wait_tone,
+                                };
+                                ui.label(th::text(&label, 13.0, th::INK));
+                                if Self::tone_combo(ui, "", kind, v, false) {
+                                    changed = true;
+                                    preview = Some((kind, v.clone()));
+                                }
+                                if th::soft(ui, &tr("试听"), th::LIGHT, th::ACCENT).clicked() {
+                                    preview = Some((kind, v.clone()));
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    if th::toggle(ui, &mut p.key_tones, &tr("拨号键音 · 钢琴")).changed() {
+                        changed = true;
+                    }
+                    if let Some((k, id)) = preview {
+                        self.preview_ring = Player::tone(self.audio_out.as_deref(), k, &id, false)
+                            .map(|r| (r, Instant::now()));
+                    }
+                    if changed {
+                        self.prefs_changed();
+                    }
+                });
+                ui.add_space(12.0);
+                self.background_card(ui);
+                ui.add_space(12.0);
+                th::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    th::title(ui, tr("短信"));
+                    let mut on = self.x.prefs.enter_sends;
+                    if th::toggle(
+                        ui,
+                        &mut on,
+                        &tr("回车键发送消息（关闭时回车换行，Ctrl+Enter 发送）"),
+                    )
+                    .changed()
+                    {
+                        self.x.prefs.enter_sends = on;
+                        self.prefs_changed();
+                    }
+                });
+                ui.add_space(12.0);
+                th::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    th::title(ui, tr("通话"));
+                    if th::toggle(ui, &mut self.record, &tr("自动录制每次通话")).changed() {
+                        self.x.prefs.auto_record = self.record;
+                        self.save_account();
+                        self.prefs_changed();
+                    }
+                    if th::toggle(
+                        ui,
+                        &mut self.secure,
+                        &tr("音视频使用 SRTP 加密（重新登录后生效）"),
+                    )
+                    .changed()
+                    {
+                        self.x.prefs.secure = self.secure;
+                        self.save_account();
+                        self.prefs_changed();
+                    }
+                    ui.horizontal(|ui| {
+                        if th::soft(ui, &tr("通话录音"), th::LIGHT, th::ACCENT).clicked() {
+                            self.x.sub = Sub::Recordings;
+                        }
+                        if th::soft(ui, &tr("骚扰拦截"), th::LIGHT, th::ACCENT).clicked() {
+                            self.x.sub = Sub::Blocking;
+                        }
+                        if th::soft(ui, &tr("语音留言"), th::LIGHT, th::ACCENT).clicked() {
+                            self.x.sub = Sub::Voicemail;
+                            self.start_voicemail();
                         }
                     });
                 });
-                if !self.x.sync_note.is_empty() {
-                    ui.label(th::text(&self.x.sync_note, 12.0, th::SECOND));
-                }
-            });
-            ui.add_space(12.0);
-            th::card(ui, |ui| {
-                ui.set_width(ui.available_width());
-                th::title(ui, tr("铃声与提示音"));
-                let p = &mut self.x.prefs;
-                let mut changed = false;
-                let mut preview: Option<(Kind, String)> = None;
-                egui::Grid::new("tones")
-                    .num_columns(3)
-                    .spacing([12.0, 8.0])
-                    .show(ui, |ui| {
-                        for (label, kind) in [
-                            (tr("来电铃声"), Kind::Ring),
-                            (tr("短信提示音"), Kind::Sms),
-                            (tr("等待音"), Kind::Wait),
-                        ] {
-                            let v = match kind {
-                                Kind::Ring => &mut p.ring,
-                                Kind::Sms => &mut p.sms_tone,
-                                Kind::Wait => &mut p.wait_tone,
-                            };
-                            ui.label(th::text(&label, 13.0, th::INK));
-                            if Self::tone_combo(ui, "", kind, v, false) {
-                                changed = true;
-                                preview = Some((kind, v.clone()));
-                            }
-                            if th::soft(ui, &tr("试听"), th::LIGHT, th::ACCENT).clicked() {
-                                preview = Some((kind, v.clone()));
-                            }
+                ui.add_space(12.0);
+                th::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    th::title(ui, tr("声音设备"));
+                    let ins = self.in_devices.clone();
+                    let outs = self.out_devices.clone();
+                    egui::Grid::new("devices")
+                        .num_columns(2)
+                        .spacing([12.0, 10.0])
+                        .show(ui, |ui| {
+                            ui.label(tr("麦克风"));
+                            egui::ComboBox::from_id_salt("mic")
+                                .width(320.0)
+                                .selected_text(self.audio_in.clone().unwrap_or_else(|| tr("默认")))
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.audio_in, None, tr("默认"));
+                                    for d in &ins {
+                                        ui.selectable_value(&mut self.audio_in, Some(d.clone()), d);
+                                    }
+                                });
                             ui.end_row();
+                            ui.label(tr("扬声器"));
+                            egui::ComboBox::from_id_salt("spk")
+                                .width(320.0)
+                                .selected_text(self.audio_out.clone().unwrap_or_else(|| tr("默认")))
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.audio_out, None, tr("默认"));
+                                    for d in &outs {
+                                        ui.selectable_value(
+                                            &mut self.audio_out,
+                                            Some(d.clone()),
+                                            d,
+                                        );
+                                    }
+                                });
+                            ui.end_row();
+                        });
+                    if th::soft(ui, &tr("刷新设备列表"), th::LIGHT, th::ACCENT).clicked() {
+                        self.in_devices = crate::media::input_names();
+                        self.out_devices = crate::media::output_names();
+                    }
+                    ui.label(th::text(tr("更改在下一次通话时生效。"), 12.0, th::SECOND));
+                });
+                ui.add_space(12.0);
+                th::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    th::title(ui, tr("语言 / Language"));
+                    ui.horizontal_wrapped(|ui| {
+                        for (code, name) in crate::i18n::options() {
+                            let label = if code == "auto" {
+                                tr(name)
+                            } else {
+                                name.to_string()
+                            };
+                            let on = self.lang_pref == code;
+                            let clicked = if on {
+                                th::primary(ui, &label, true, 0.0).clicked()
+                            } else {
+                                th::soft(ui, &label, th::LIGHT, th::INK).clicked()
+                            };
+                            if clicked {
+                                self.lang_pref = code.to_string();
+                                crate::i18n::save_pref(code);
+                                crate::i18n::apply_pref(code);
+                                self.x.prefs.lang = code.to_string();
+                                self.prefs_changed();
+                            }
                         }
                     });
-                if th::toggle(ui, &mut p.key_tones, &tr("拨号键音 · 钢琴")).changed() {
-                    changed = true;
-                }
-                if let Some((k, id)) = preview {
-                    self.preview_ring = Player::tone(self.audio_out.as_deref(), k, &id, false)
-                        .map(|r| (r, Instant::now()));
-                }
-                if changed {
-                    self.prefs_changed();
-                }
-            });
-            ui.add_space(12.0);
-            self.background_card(ui);
-            ui.add_space(12.0);
-            th::card(ui, |ui| {
-                ui.set_width(ui.available_width());
-                th::title(ui, tr("短信"));
-                let mut on = self.x.prefs.enter_sends;
-                if th::toggle(
+                });
+                ui.add_space(12.0);
+                self.storage_card(ui);
+                ui.add_space(12.0);
+                let icons = self.icons.clone().expect("icons");
+                if th::entry(
                     ui,
-                    &mut on,
-                    &tr("回车键发送消息（关闭时回车换行，Ctrl+Enter 发送）"),
+                    &icons,
+                    "logo_96",
+                    &tr("关于 LineFacet"),
+                    &tr("检查更新、运行日志、本机信息"),
                 )
-                .changed()
+                .clicked()
                 {
-                    self.x.prefs.enter_sends = on;
-                    self.prefs_changed();
+                    self.x.sub = Sub::About;
                 }
-            });
-            ui.add_space(12.0);
-            th::card(ui, |ui| {
-                ui.set_width(ui.available_width());
-                th::title(ui, tr("通话"));
-                if th::toggle(ui, &mut self.record, &tr("自动录制每次通话")).changed() {
-                    self.x.prefs.auto_record = self.record;
-                    self.save_account();
-                    self.prefs_changed();
-                }
-                if th::toggle(
-                    ui,
-                    &mut self.secure,
-                    &tr("音视频使用 SRTP 加密（重新登录后生效）"),
-                )
-                .changed()
-                {
-                    self.x.prefs.secure = self.secure;
-                    self.save_account();
-                    self.prefs_changed();
-                }
-                ui.horizontal(|ui| {
-                    if th::soft(ui, &tr("通话录音"), th::LIGHT, th::ACCENT).clicked() {
-                        self.x.sub = Sub::Recordings;
-                    }
-                    if th::soft(ui, &tr("骚扰拦截"), th::LIGHT, th::ACCENT).clicked() {
-                        self.x.sub = Sub::Blocking;
-                    }
-                    if th::soft(ui, &tr("语音留言"), th::LIGHT, th::ACCENT).clicked() {
-                        self.x.sub = Sub::Voicemail;
-                        self.start_voicemail();
+                ui.add_space(12.0);
+                th::card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    th::title(ui, tr("退出软件"));
+                    ui.label(th::text(
+                        tr("退出后收不到来电和短信，直到再次打开。"),
+                        12.5,
+                        th::SECOND,
+                    ));
+                    if th::soft(ui, &tr("退出软件"), th::LIGHT, th::RED).clicked() {
+                        self.x.quitting = true;
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
-            });
-            ui.add_space(12.0);
-            th::card(ui, |ui| {
-                ui.set_width(ui.available_width());
-                th::title(ui, tr("声音设备"));
-                let ins = self.in_devices.clone();
-                let outs = self.out_devices.clone();
-                egui::Grid::new("devices")
-                    .num_columns(2)
-                    .spacing([12.0, 10.0])
-                    .show(ui, |ui| {
-                        ui.label(tr("麦克风"));
-                        egui::ComboBox::from_id_salt("mic")
-                            .width(320.0)
-                            .selected_text(self.audio_in.clone().unwrap_or_else(|| tr("默认")))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.audio_in, None, tr("默认"));
-                                for d in &ins {
-                                    ui.selectable_value(&mut self.audio_in, Some(d.clone()), d);
-                                }
-                            });
-                        ui.end_row();
-                        ui.label(tr("扬声器"));
-                        egui::ComboBox::from_id_salt("spk")
-                            .width(320.0)
-                            .selected_text(self.audio_out.clone().unwrap_or_else(|| tr("默认")))
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut self.audio_out, None, tr("默认"));
-                                for d in &outs {
-                                    ui.selectable_value(&mut self.audio_out, Some(d.clone()), d);
-                                }
-                            });
-                        ui.end_row();
-                    });
-                if th::soft(ui, &tr("刷新设备列表"), th::LIGHT, th::ACCENT).clicked() {
-                    self.in_devices = crate::media::input_names();
-                    self.out_devices = crate::media::output_names();
-                }
-                ui.label(th::text(tr("更改在下一次通话时生效。"), 12.0, th::SECOND));
-            });
-            ui.add_space(12.0);
-            th::card(ui, |ui| {
-                ui.set_width(ui.available_width());
-                th::title(ui, tr("语言 / Language"));
-                ui.horizontal_wrapped(|ui| {
-                    for (code, name) in crate::i18n::options() {
-                        let label = if code == "auto" {
-                            tr(name)
-                        } else {
-                            name.to_string()
-                        };
-                        let on = self.lang_pref == code;
-                        let clicked = if on {
-                            th::primary(ui, &label, true, 0.0).clicked()
-                        } else {
-                            th::soft(ui, &label, th::LIGHT, th::INK).clicked()
-                        };
-                        if clicked {
-                            self.lang_pref = code.to_string();
-                            crate::i18n::save_pref(code);
-                            crate::i18n::apply_pref(code);
-                            self.x.prefs.lang = code.to_string();
-                            self.prefs_changed();
-                        }
-                    }
-                });
-            });
-            ui.add_space(12.0);
-            th::card(ui, |ui| {
-                ui.set_width(ui.available_width());
-                th::title(ui, tr("退出软件"));
-                ui.label(th::text(
-                    tr("退出后收不到来电和短信，直到再次打开。"),
-                    12.5,
-                    th::SECOND,
-                ));
-                if th::soft(ui, &tr("退出软件"), th::LIGHT, th::RED).clicked() {
-                    self.x.quitting = true;
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            });
+                ui.add_space(12.0);
+            })
         });
     }
 
-    fn back_row(&mut self, ui: &mut egui::Ui, title: &str) {
+    pub(super) fn back_row(&mut self, ui: &mut egui::Ui, title: &str) {
         ui.horizontal(|ui| {
-            if th::soft(ui, &format!("‹  {}", tr("设置")), th::LIGHT, th::ACCENT).clicked() {
+            let back = if self.page == Page::More {
+                tr("返回更多")
+            } else {
+                tr("返回设置")
+            };
+            if th::soft(ui, &back, th::LIGHT, th::ACCENT).clicked() {
                 self.x.sub = Sub::None;
             }
             ui.label(th::strong(title, 18.0, th::INK));
@@ -1743,7 +1923,7 @@ impl App {
         self.x.vm = Some(vm);
     }
 
-    fn voicemail_page(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn voicemail_page(&mut self, ui: &mut egui::Ui) {
         self.back_row(ui, &tr("语音留言"));
         let configured = !self.x.vm_token.is_empty();
         if !configured || self.x.vm_edit {
@@ -2196,26 +2376,89 @@ impl App {
                     ui.label(th::text(crate::i18n::tr_dyn(e), 12.5, th::RED));
                 }
                 U::Found(r) => {
-                    ui.label(th::strong(
-                        format!("{}{}", tr("发现新版本 "), r.version),
-                        14.0,
-                        th::ACCENT,
-                    ));
-                    if !r.notes.is_empty() {
-                        ui.label(th::text(&r.notes, 12.5, th::SECOND));
-                    }
+                    ui.horizontal(|ui| {
+                        ui.label(th::strong(
+                            format!("{}{}", tr("发现新版本 "), r.version),
+                            15.0,
+                            th::ACCENT,
+                        ));
+                        ui.label(th::text(
+                            format!(
+                                "{} {} · {}",
+                                tr("当前"),
+                                env!("CARGO_PKG_VERSION"),
+                                size_text(r.size)
+                            ),
+                            12.0,
+                            th::SECOND,
+                        ));
+                    });
+                    notes(ui, &r.notes);
+                    ui.add_space(6.0);
                     if th::primary(ui, &tr("下载并安装"), !self.in_call, 140.0).clicked() {
                         crate::updater::download(self.x.update.clone(), r.clone());
                     }
                 }
-                U::Downloading(r, got) => {
-                    let p = if r.size > 0 {
-                        *got as f32 / r.size as f32
+                U::Downloading(r, p) => {
+                    ui.label(th::strong(
+                        format!("{}{}", tr("正在下载 "), r.version),
+                        14.0,
+                        th::INK,
+                    ));
+                    notes(ui, &r.notes);
+                    ui.add_space(6.0);
+                    let total = if p.total > 0 { p.total } else { r.size };
+                    let f = if total > 0 {
+                        (p.got as f32 / total as f32).clamp(0.0, 1.0)
                     } else {
                         0.0
                     };
-                    ui.add(egui::ProgressBar::new(p).text(format!("{} MB", got / 1_048_576)));
-                    ui.ctx().request_repaint_after(Duration::from_millis(300));
+                    // a slim rounded bar with the percentage, then size · downloaded · speed · route
+                    let (bar, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 10.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(bar, 5.0, th::LIGHT);
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            bar.min,
+                            egui::vec2(bar.width() * f, bar.height()),
+                        ),
+                        5.0,
+                        th::ACCENT,
+                    );
+                    ui.add_space(4.0);
+                    let line = match p.phase {
+                        "select" => tr("正在挑选最快的下载线路…"),
+                        "retry" => format!(
+                            "{} · {}{}",
+                            tr("换一条线路继续"),
+                            tr("已下载 "),
+                            size_text(p.got)
+                        ),
+                        "verify" => tr("正在校验安装包…"),
+                        _ => format!(
+                            "{:.0}% · {}{} / {} · {}/s · {}{}",
+                            f * 100.0,
+                            tr("已下载 "),
+                            size_text(p.got),
+                            size_text(total),
+                            size_text(p.speed),
+                            tr("线路："),
+                            tr(&p.route)
+                        ),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(th::text(line, 12.5, th::SECOND));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if p.phase != "verify"
+                                && th::soft(ui, &tr("取消"), th::LIGHT, th::RED).clicked()
+                            {
+                                crate::updater::cancel();
+                            }
+                        });
+                    });
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
                 }
                 U::Ready(r, path) => {
                     ui.label(th::text(
@@ -2263,4 +2506,57 @@ pub fn is_emergency(n: &str) -> bool {
             | "997"
             | "998"
     )
+}
+
+/// 12.3 MB / 860 KB.
+fn size_text(b: u64) -> String {
+    if b >= 1 << 30 {
+        format!("{:.2} GB", b as f64 / (1u64 << 30) as f64)
+    } else if b >= 1 << 20 {
+        format!("{:.1} MB", b as f64 / (1u64 << 20) as f64)
+    } else {
+        format!("{} KB", b.div_ceil(1024))
+    }
+}
+
+/// The release notes (Markdown-ish lines), in a soft box that scrolls when long.
+fn notes(ui: &mut egui::Ui, text: &str) {
+    if text.trim().is_empty() {
+        return;
+    }
+    egui::Frame::none()
+        .fill(th::LIGHT)
+        .rounding(12.0)
+        .inner_margin(egui::Margin::same(12.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(th::strong(tr("更新内容"), 13.0, th::INK));
+            egui::ScrollArea::vertical()
+                .id_salt("update-notes")
+                .max_height(180.0)
+                .show(ui, |ui| {
+                    for l in text.lines() {
+                        let t = l.trim();
+                        if t.is_empty() {
+                            ui.add_space(3.0);
+                        } else if let Some(h) = t
+                            .strip_prefix("## ")
+                            .or_else(|| t.strip_prefix("# "))
+                            .or_else(|| t.strip_prefix("### "))
+                        {
+                            ui.label(th::strong(h, 13.0, th::INK));
+                        } else if let Some(i) =
+                            t.strip_prefix("- ").or_else(|| t.strip_prefix("* "))
+                        {
+                            ui.label(th::text(
+                                format!("•  {}", i.replace("**", "")),
+                                12.5,
+                                th::SECOND,
+                            ));
+                        } else {
+                            ui.label(th::text(t.replace("**", ""), 12.5, th::SECOND));
+                        }
+                    }
+                });
+        });
 }

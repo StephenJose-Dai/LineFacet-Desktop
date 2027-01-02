@@ -27,10 +27,23 @@ pub enum Command {
         note: String,
     },
     Hangup,
-    /// `tag` is the app's own id for this message; it comes back in `Event::MessageResult`.
+    /// `tag` is the message's Call-ID (the same when it is sent again); it comes back in `Event::MessageResult`.
     Sms {
         target: String,
         text: String,
+        tag: String,
+    },
+    /// A JSON request to sip:<user>@server (settings / sync); its answer (status, body) goes to `reply`, not to the
+    /// app's events. A worker that stops drops `reply` (= no answer).
+    Json {
+        user: String,
+        ctype: String,
+        body: String,
+        reply: std::sync::mpsc::Sender<(u16, String)>,
+    },
+    /// An op for the server's message status service (`{"op":"read","ids":[…]}`); the answer comes back with `tag`.
+    Status {
+        body: String,
         tag: String,
     },
     SendFile {
@@ -147,6 +160,8 @@ pub struct Setup {
     pub register_headers: Vec<(String, String)>,
     pub invite_headers: Vec<(String, String)>,
     pub rules: linefacet_engine::block::Rules,
+    /// Wakes the window when an event arrives (instead of the window polling several times a second).
+    pub wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Spawn the transport worker. `account.local_port` 0 = any free port (the default). Returns a command
@@ -181,14 +196,41 @@ pub fn spawn(
         d.register(now());
         // app tags of the messages in flight, by SIP id
         let mut tags: std::collections::HashMap<String, String> = Default::default();
+        let mut replies: std::collections::HashMap<String, std::sync::mpsc::Sender<(u16, String)>> =
+            Default::default();
         let mut buf = vec![0u8; 65535]; // a conference member list can be large
-        let deliver = |events: Vec<Event>, tags: &mut std::collections::HashMap<String, String>| {
+        let wake = setup.wake.clone();
+        type Replies = std::collections::HashMap<String, std::sync::mpsc::Sender<(u16, String)>>;
+        let deliver = |events: Vec<Event>,
+                       tags: &mut std::collections::HashMap<String, String>,
+                       replies: &mut Replies| {
+            if !events.is_empty() {
+                if let Some(w) = &wake {
+                    w();
+                }
+            }
             for e in events {
                 let e = match e {
-                    Event::MessageResult { id, code } => match tags.remove(&id) {
-                        Some(tag) => Event::MessageResult { id: tag, code },
+                    Event::MessageResult {
+                        id,
+                        code,
+                        state,
+                        receipt,
+                    } => match tags.remove(&id) {
+                        Some(tag) => Event::MessageResult {
+                            id: tag,
+                            code,
+                            state,
+                            receipt,
+                        },
                         None => continue,
                     },
+                    Event::GroupAnswer { id, code, body } if replies.contains_key(&id) => {
+                        if let Some(r) = replies.remove(&id) {
+                            let _ = r.send((code, body));
+                        }
+                        continue;
+                    }
                     Event::GroupAnswer { id, code, body } => match tags.remove(&id) {
                         Some(tag) => Event::GroupAnswer {
                             id: tag,
@@ -220,8 +262,26 @@ pub fn spawn(
                     Command::Decline => d.decline(),
                     Command::Reject { code, reason, note } => d.reject(code, &reason, &note),
                     Command::Hangup => d.hangup(),
+                    // the app's tag is also the message's id (X-LineFacet-Message), named by read receipts
                     Command::Sms { target, text, tag } => {
-                        let id = d.sms(&target, &text);
+                        let id = if tag.len() >= 8 {
+                            d.sms_cid(&target, &text, &tag)
+                        } else {
+                            d.sms(&target, &text)
+                        };
+                        tags.insert(id, tag);
+                    }
+                    Command::Json {
+                        user,
+                        ctype,
+                        body,
+                        reply,
+                    } => {
+                        let id = d.json_request(&user, &ctype, &body);
+                        replies.insert(id, reply);
+                    }
+                    Command::Status { body, tag } => {
+                        let id = d.send_status(&body);
                         tags.insert(id, tag);
                     }
                     Command::SendFile {
@@ -230,7 +290,11 @@ pub fn spawn(
                         tag,
                         voice,
                     } => {
-                        let mid = d.send_file(&target, &id, voice);
+                        let mid = if tag.len() >= 8 {
+                            d.send_file_cid(&target, &id, voice, &tag)
+                        } else {
+                            d.send_file(&target, &id, voice)
+                        };
                         tags.insert(mid, tag);
                     }
                     Command::Location { target, body, tag } => {
@@ -265,7 +329,7 @@ pub fn spawn(
                     tags.clear();
                 }
                 let ev = d.take_events();
-                if !deliver(ev, &mut tags) && quitting.is_none() {
+                if !deliver(ev, &mut tags, &mut replies) && quitting.is_none() {
                     d.hangup();
                     d.unregister();
                     quitting = Some(now() + 1500);
@@ -281,7 +345,7 @@ pub fn spawn(
                         if ev.iter().any(|e| matches!(e, Event::Unregistered)) {
                             return;
                         }
-                    } else if !deliver(ev, &mut tags) {
+                    } else if !deliver(ev, &mut tags, &mut replies) {
                         quitting = Some(now() + 1500);
                     }
                 }
@@ -297,7 +361,7 @@ pub fn spawn(
                 }
                 Some(_) => {}
                 None => {
-                    deliver(ev, &mut tags);
+                    deliver(ev, &mut tags, &mut replies);
                 }
             }
         }

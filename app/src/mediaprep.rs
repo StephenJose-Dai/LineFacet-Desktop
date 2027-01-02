@@ -65,8 +65,20 @@ pub fn image_jpeg(path: &Path) -> Option<Vec<u8>> {
 /// transcode would need heavy bundled codecs, so this uses the user's own ffmpeg when available.
 pub fn video_ffmpeg(path: &Path) -> Option<std::path::PathBuf> {
     use std::process::{Command, Stdio};
-    // ffmpeg must be on PATH
-    let probe = Command::new("ffmpeg")
+    // already H.264 in MP4: it plays on every phone and in this app, send it as it is
+    if crate::player::is_h264_mp4(path) {
+        return None;
+    }
+    // ffmpeg must be on PATH; it runs hidden (no console window on Windows)
+    fn hidden(c: &mut Command) -> &mut Command {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        c
+    }
+    let probe = hidden(&mut Command::new("ffmpeg"))
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -79,7 +91,7 @@ pub fn video_ffmpeg(path: &Path) -> Option<std::path::PathBuf> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let out = std::env::temp_dir().join(format!("linefacet_vid_{nanos}.mp4"));
-    let status = Command::new("ffmpeg")
+    let status = hidden(&mut Command::new("ffmpeg"))
         .args(["-y", "-i"])
         .arg(path)
         .args([

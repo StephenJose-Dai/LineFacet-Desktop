@@ -119,6 +119,16 @@ pub struct ChatX {
     pub viewing: Option<Msg>,
     /// emoji panel tab: 0 emoji, 1 favourite stickers
     pub emoji_tab: u8,
+    /// last read report check and last resend of unanswered messages (unix seconds); resend at once when due
+    pub receipts_at: u64,
+    pub outbox_at: u64,
+    pub outbox_now: bool,
+    /// the server keeps offline messages and reports 未读/已读 (X-LineFacet-Status: 1 in the REGISTER 200)
+    pub status_ok: bool,
+    /// read reports on their way: tag → message ids (unmarked again when the server does not take them)
+    pub read_batches: HashMap<String, Vec<String>>,
+    /// a video's length in seconds (from the local file), by file id
+    pub durations: HashMap<String, Option<u64>>,
     /// what each attachment turned out to be, from its content (file id → video / audio / image / file)
     pub kinds: HashMap<String, String>,
     pub probing: HashSet<String>,
@@ -425,25 +435,7 @@ impl App {
                     .and_then(|p| crate::tones::Clip::start(self.audio_out.as_deref(), Arc::new(p)))
                 {
                     Some(clip) => self.c.playing = Some((id.to_string(), clip)),
-                    None => {
-                        // a sound format the app cannot decode: the system's player
-                        let dir = crate::paths::data_dir().join("open");
-                        let _ = std::fs::create_dir_all(&dir);
-                        let name = self
-                            .messages
-                            .iter()
-                            .find_map(|m| {
-                                m.file.as_ref().filter(|f| f.0 == id).map(|f| f.1.clone())
-                            })
-                            .filter(|n| !n.is_empty())
-                            .unwrap_or_else(|| format!("{id}.audio"));
-                        let to = dir.join(safe_name(&name));
-                        if std::fs::copy(&path, &to).is_ok() {
-                            super::ui::open_folder(ctx, &to);
-                        } else {
-                            self.note(tr("无法播放这条语音"));
-                        }
-                    }
+                    None => self.note(tr("这段声音的格式软件内暂不能播放")),
                 }
             }
             Then::Open(name) => {
@@ -468,7 +460,10 @@ impl App {
                 if std::fs::copy(&path, &to).is_err() {
                     return;
                 }
-                if sniffed == "video" || crate::player::Player::can_play(&name) {
+                if sniffed == "video"
+                    || crate::player::Player::can_play(&name)
+                    || crate::sniff::by_name(&name) == Some("video")
+                {
                     let mut p =
                         crate::player::Player::start(&to, &name, self.audio_out.clone(), ctx);
                     p.msg = self.c.video_msg.take();
@@ -582,29 +577,52 @@ impl App {
                         Vec2::new(160.0, 110.0),
                         egui::Sense::click_and_drag(),
                     );
-                    ui.painter()
-                        .rect_filled(rect, 10.0, Color32::from_black_alpha(25));
-                    ui.painter().text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        if kind == "video" { "🎬" } else { "🖼" },
-                        egui::FontId::proportional(28.0),
-                        th::SECOND,
-                    );
+                    let fill = if kind == "video" {
+                        Color32::from_rgb(0x2b, 0x2d, 0x3a)
+                    } else {
+                        Color32::from_black_alpha(25)
+                    };
+                    ui.painter().rect_filled(rect, 10.0, fill);
                     r
                 }
             };
             if kind == "video" {
+                // like WeChat: a ring with a triangle, the length at the bottom right
                 let c = r.rect.center();
-                ui.painter()
-                    .circle_filled(c, 22.0, Color32::from_black_alpha(110));
-                ui.painter().text(
-                    c + Vec2::new(2.0, 0.0),
-                    Align2::CENTER_CENTER,
-                    "▶",
-                    egui::FontId::proportional(22.0),
+                let p = ui.painter();
+                p.circle_filled(c, 22.0, Color32::from_black_alpha(90));
+                p.circle_stroke(c, 22.0, egui::Stroke::new(2.0_f32, Color32::WHITE));
+                p.add(egui::Shape::convex_polygon(
+                    vec![
+                        c + Vec2::new(-6.0, -9.0),
+                        c + Vec2::new(10.0, 0.0),
+                        c + Vec2::new(-6.0, 9.0),
+                    ],
                     Color32::WHITE,
-                );
+                    egui::Stroke::NONE,
+                ));
+                let secs =
+                    *self.c.durations.entry(id.clone()).or_insert_with(|| {
+                        local_file(&id).and_then(|f| crate::player::duration(&f))
+                    });
+                if let Some(d) = secs {
+                    let t = format!("{}:{:02}", d / 60, d % 60);
+                    let at = r.rect.right_bottom() - Vec2::new(8.0, 6.0);
+                    p.text(
+                        at + Vec2::new(1.0, 1.0),
+                        Align2::RIGHT_BOTTOM,
+                        &t,
+                        egui::FontId::proportional(12.0),
+                        Color32::from_black_alpha(160),
+                    );
+                    p.text(
+                        at,
+                        Align2::RIGHT_BOTTOM,
+                        &t,
+                        egui::FontId::proportional(12.0),
+                        Color32::WHITE,
+                    );
+                }
             }
             if r.clicked() {
                 if kind == "video" {
@@ -1649,6 +1667,8 @@ impl App {
                 text: m.text.clone(),
                 file: Some((id.clone(), name, kind, size)),
                 read: true,
+                mid: linefacet_engine::call::message_id(&key, self.user.trim()),
+                cid: key.clone(),
                 tag: key.clone(),
                 state: 1,
                 voice: m.voice,
@@ -2166,6 +2186,7 @@ impl App {
             };
             match d.result {
                 Ok((id, kind, size)) => {
+                    let me = self.user.trim().to_string();
                     let m = &mut self.messages[i];
                     if let (Some(local), true) = (local_file(&d.tag), valid_id(&id)) {
                         if local_file(&id).is_none() {
@@ -2182,6 +2203,11 @@ impl App {
                         }
                     }
                     m.note.clear();
+                    if m.cid.is_empty() && !m.peer.starts_with(groups::PREFIX) {
+                        // the tag is the file message's Call-ID
+                        m.cid = m.tag.clone();
+                        m.mid = linefacet_engine::call::message_id(&m.cid, &me);
+                    }
                     let (peer, voice, key) = (m.peer.clone(), m.voice, m.tag.clone());
                     self.messages_dirty = true;
                     if peer.starts_with(groups::PREFIX) {
@@ -2392,5 +2418,87 @@ mod tests {
         let w = wav(&[0, 1000, -1000], 8000);
         let p = crate::tones::wav(&w).unwrap();
         assert_eq!((p.rate, p.samples.len()), (8000, 3));
+    }
+}
+
+impl App {
+    /// LineFacet is in front: not minimised and not in the tray (reads are reported only then).
+    pub(super) fn foreground(&self, ctx: &egui::Context) -> bool {
+        !self.e.in_tray && !ctx.input(|i| i.viewport().minimized.unwrap_or(false))
+    }
+
+    /// Every few seconds (docs/server/未读已读与离线消息.md): tell the server what has been read here
+    /// (at most 500 ids a time; what it did not take goes again), and send again messages the server never
+    /// answered, with their own Call-ID: at once after signing in, then every minute.
+    pub(super) fn receipts_and_retries(&mut self) {
+        let now = records::unix_now();
+        if self.worker.is_none() || !self.x.registered {
+            self.c.outbox_now = true;
+            return;
+        }
+        if self.c.receipts_at + 2 <= now {
+            self.c.receipts_at = now;
+            if self.c.status_ok && self.c.read_batches.is_empty() {
+                let ids: Vec<String> = self
+                    .messages
+                    .iter_mut()
+                    .filter(|m| {
+                        !m.me
+                            && m.read
+                            && !m.receipt
+                            && m.mid.len() == 32
+                            && !m.peer.starts_with(crate::groups::PREFIX)
+                    })
+                    .take(500)
+                    .map(|m| {
+                        m.receipt = true;
+                        m.mid.clone()
+                    })
+                    .collect();
+                if !ids.is_empty() {
+                    self.messages_dirty = true;
+                    let tag = format!("read:{}", crate::groups::client_id());
+                    self.c.read_batches.insert(tag.clone(), ids.clone());
+                    self.send(Command::Status {
+                        body: serde_json::json!({"op": "read", "ids": ids}).to_string(),
+                        tag,
+                    });
+                }
+            }
+        }
+        if self.c.outbox_now || self.c.outbox_at + 60 <= now {
+            self.c.outbox_now = false;
+            self.c.outbox_at = now;
+            let mut out = Vec::new();
+            for m in self
+                .messages
+                .iter_mut()
+                .filter(|m| m.me && m.state == 3 && !m.cid.is_empty() && m.tag.is_empty())
+            {
+                m.tag = m.cid.clone();
+                out.push((
+                    m.peer.clone(),
+                    m.text.clone(),
+                    m.file.clone(),
+                    m.voice,
+                    m.cid.clone(),
+                ));
+            }
+            for (peer, text, file, voice, cid) in out {
+                match file {
+                    Some((id, ..)) => self.send(Command::SendFile {
+                        target: peer,
+                        id,
+                        tag: cid,
+                        voice,
+                    }),
+                    None => self.send(Command::Sms {
+                        target: peer,
+                        text,
+                        tag: cid,
+                    }),
+                }
+            }
+        }
     }
 }

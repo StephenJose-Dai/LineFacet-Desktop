@@ -2,8 +2,9 @@
 //! extension.
 //!
 //! A sent location is a plain text message that any phone or old client can read:
-//! `[位置] 名称\n地址\nhttps://uri.amap.com/marker?position=经度,纬度&name=…&coordinate=wgs84` — LineFacet shows
-//! it as a card with a small map. Live sharing is SIP MESSAGE application/vnd.linefacet.location+json
+//! `[位置] 名称\n地址\nhttps://apis.map.qq.com/uri/v1/marker?marker=coord:纬度,经度;title:…;addr:…&coord_type=1&referer=LineFacet`
+//! (Tencent Maps; older messages carry an AMap link, still read) — LineFacet shows it as a card with a small map.
+//! Names and addresses come from the Tencent location service; its key is put in at build time (GitHub secret). Live sharing is SIP MESSAGE application/vnd.linefacet.location+json
 //! (docs/server/实时位置共享.md); nothing of it is stored.
 
 use super::*;
@@ -68,25 +69,39 @@ pub fn text(p: &Place) -> String {
         p.address.clone()
     };
     format!(
-        "[位置] {name}\n{addr}\nhttps://uri.amap.com/marker?position={:.6},{:.6}&name={}&coordinate=wgs84&callnative=0",
-        p.lon,
+        "[位置] {name}\n{addr}\nhttps://apis.map.qq.com/uri/v1/marker?marker=coord:{:.6},{:.6};title:{};addr:{}&coord_type=1&referer=LineFacet",
         p.lat,
-        enc(&name)
+        p.lon,
+        enc(&name),
+        enc(&addr)
     )
 }
+
+const TENCENT: &str = "https://apis.map.qq.com/uri/v1/marker?marker=coord:";
+const AMAP: &str = "https://uri.amap.com/marker?position=";
 
 /// A location message, or None for any other text.
 pub fn parse(text: &str) -> Option<Place> {
     if !text.starts_with("[位置]") {
         return None;
     }
-    let at = text.find("https://uri.amap.com/marker?position=")?;
-    let rest = &text[at + "https://uri.amap.com/marker?position=".len()..];
-    let end = rest
-        .find(|c: char| c == '&' || c.is_whitespace())
-        .unwrap_or(rest.len());
-    let (lon, lat) = rest[..end].split_once(',')?;
-    let (lon, lat): (f64, f64) = (lon.parse().ok()?, lat.parse().ok()?);
+    let (at, lat, lon, rest) = if let Some(at) = text.find(TENCENT) {
+        let rest = &text[at + TENCENT.len()..];
+        let end = rest
+            .find(|c: char| c == ';' || c == '&' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let (lat, lon) = rest[..end].split_once(',')?;
+        (at, lat.parse().ok()?, lon.parse().ok()?, rest)
+    } else {
+        let at = text.find(AMAP)?;
+        let rest = &text[at + AMAP.len()..];
+        let end = rest
+            .find(|c: char| c == '&' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        let (lon, lat) = rest[..end].split_once(',')?;
+        (at, lat.parse().ok()?, lon.parse().ok()?, rest)
+    };
+    let (lat, lon): (f64, f64) = (lat, lon);
     if lat.abs() > 90.0 || lon.abs() > 180.0 || !lat.is_finite() || !lon.is_finite() {
         return None;
     }
@@ -99,8 +114,12 @@ pub fn parse(text: &str) -> Option<Place> {
         .to_string();
     let address = lines.next().unwrap_or("").trim().to_string();
     if name.is_empty() {
-        if let Some(n) = rest.split('&').find_map(|kv| kv.strip_prefix("name=")) {
-            name = dec(n.split_whitespace().next().unwrap_or(""));
+        let first = rest.split_whitespace().next().unwrap_or("");
+        if let Some(n) = first
+            .split(['&', ';'])
+            .find_map(|kv| kv.strip_prefix("name=").or(kv.strip_prefix("title:")))
+        {
+            name = dec(n);
         }
     }
     Some(Place {
@@ -118,7 +137,7 @@ pub fn link(p: &Place) -> String {
 
 // ---------------------------------------------------------------- the map
 
-/// WGS-84 → GCJ-02 (what AMap tiles use inside China).
+/// WGS-84 → GCJ-02 (what Tencent Maps uses inside China).
 pub fn gcj(lat: f64, lon: f64) -> (f64, f64) {
     if !(72.004..=137.8347).contains(&lon) || !(0.8293..=55.8271).contains(&lat) {
         return (lat, lon);
@@ -239,7 +258,7 @@ impl Tiles {
                 }
             }
         }
-        if self.tex.len() > 400 {
+        if self.tex.len() > 120 {
             self.tex.clear(); // simple bound on memory; visible tiles load again
         }
     }
@@ -261,12 +280,13 @@ impl Tiles {
         self.loading.insert(k);
         let (slot, ctx) = (self.slot.clone(), ctx.clone());
         std::thread::spawn(move || {
+            // Tencent Maps tiles (GCJ-02, rows counted from the bottom)
             let url = format!(
-                "https://webrd0{}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={}&y={}&z={}",
-                1 + ((k.1 + k.2) & 3),
+                "https://rt{}.map.gtimg.com/tile?z={}&x={}&y={}&type=vector&styleid=3",
+                (k.1 + k.2) & 3,
+                k.0,
                 k.1,
-                k.2,
-                k.0
+                (1i64 << k.0) - 1 - k.2 as i64
             );
             let img = ureq::get(&url)
                 .timeout(std::time::Duration::from_secs(8))
@@ -442,40 +462,112 @@ fn draw_pin(p: &egui::Painter, at: Pos2, color: Color32) {
 
 // ---------------------------------------------------------------- reverse geocoding
 
-/// Name and address of a position (OpenStreetMap Nominatim, in Chinese; best effort).
-fn lookup(lat: f64, lon: f64) -> (String, String) {
-    let url = format!("https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&accept-language=zh-CN&lat={lat:.6}&lon={lon:.6}");
-    let Ok(r) = ureq::get(&url)
-        .set(
-            "User-Agent",
-            &format!("LineFacet-desktop/{}", env!("CARGO_PKG_VERSION")),
-        )
-        .timeout(std::time::Duration::from_secs(8))
-        .call()
-    else {
-        return (String::new(), String::new());
-    };
-    let Ok(v) = r
-        .into_string()
-        .map_err(|_| ())
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).map_err(|_| ()))
-    else {
-        return (String::new(), String::new());
-    };
-    let full = v["display_name"].as_str().unwrap_or("").to_string();
-    let parts: Vec<&str> = full.split(',').map(|s| s.trim()).collect();
-    let mut name = v["name"].as_str().unwrap_or("").to_string();
-    if name.is_empty() {
-        name = parts.first().copied().unwrap_or("").to_string();
-    }
-    let addr: String = parts
+/// The Tencent location service key (and its signing secret, if the key has 签名校验 on). Never in the source:
+/// the release build gets them from GitHub Actions secrets (TENCENT_MAP_KEY / TENCENT_MAP_SK) as the
+/// environment variables LF_TENCENT_KEY / LF_TENCENT_SK.
+pub fn key() -> (String, String) {
+    (
+        option_env!("LF_TENCENT_KEY")
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        option_env!("LF_TENCENT_SK")
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+    )
+}
+pub fn has_key() -> bool {
+    !key().0.is_empty()
+}
+
+/// The request of Tencent's reverse geocoder: parameters sorted by name; with a secret, `sig` is
+/// md5(path + "?" + the raw sorted parameters + SK) as the Tencent WebService documentation describes.
+pub fn geocoder_url(lat: f64, lon: f64, key: &str, sk: &str) -> String {
+    let (glat, glon) = gcj(lat, lon);
+    let params = [
+        ("get_poi", "1".to_string()),
+        ("key", key.to_string()),
+        ("location", format!("{glat:.6},{glon:.6}")),
+        (
+            "poi_options",
+            "address_format=short;radius=300;policy=2;orderby=_distance".to_string(),
+        ),
+    ];
+    let raw = params
         .iter()
-        .rev()
-        .filter(|p| !(p.chars().all(|c| c.is_ascii_digit()) && p.len() >= 5) && **p != "中国")
-        .copied()
+        .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
-        .join("");
-    (name, addr)
+        .join("&");
+    let mut url = format!(
+        "https://apis.map.qq.com/ws/geocoder/v1?{}",
+        params
+            .iter()
+            .map(|(k, v)| format!("{k}={}", enc(v)))
+            .collect::<Vec<_>>()
+            .join("&")
+    );
+    if !sk.is_empty() {
+        use md5::{Digest, Md5};
+        let d = Md5::digest(format!("/ws/geocoder/v1?{raw}{sk}").as_bytes());
+        url.push_str("&sig=");
+        url.push_str(&d.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    }
+    url
+}
+
+/// Name and address out of Tencent's answer: the nearest place within 100 m, else Tencent's recommended
+/// description, else a landmark; Err carries Tencent's message (wrong key, quota used up…).
+pub fn from_tencent(v: &serde_json::Value) -> Result<(String, String), String> {
+    if v["status"].as_i64() != Some(0) {
+        return Err(format!(
+            "{} {}",
+            v["status"],
+            v["message"].as_str().unwrap_or("")
+        ));
+    }
+    let r = &v["result"];
+    let s = |x: &serde_json::Value| x.as_str().unwrap_or("").trim().to_string();
+    let address = s(&r["address"]);
+    if let Some(p) = r["pois"].as_array().and_then(|a| a.first()) {
+        if p["_distance"].as_f64().unwrap_or(1e9) <= 100.0 && !s(&p["title"]).is_empty() {
+            let a = s(&p["address"]);
+            return Ok((s(&p["title"]), if a.is_empty() { address } else { a }));
+        }
+    }
+    let name = [
+        &r["formatted_addresses"]["recommend"],
+        &r["address_reference"]["landmark_l2"]["title"],
+        &r["address_reference"]["street"]["title"],
+        &r["address_reference"]["town"]["title"],
+    ]
+    .iter()
+    .map(|x| s(x))
+    .find(|x| !x.is_empty())
+    .unwrap_or_else(|| address.clone());
+    Ok((name, address))
+}
+
+/// Name and address of a position, from the Tencent location service; empty without a key or an answer.
+fn lookup(lat: f64, lon: f64) -> (String, String) {
+    let (key, sk) = key();
+    if key.is_empty() {
+        return (String::new(), String::new());
+    }
+    let v = ureq::get(&geocoder_url(lat, lon, &key, &sk))
+        .timeout(std::time::Duration::from_secs(6))
+        .call()
+        .ok()
+        .and_then(|r| r.into_string().ok())
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    match v.as_ref().map(from_tencent) {
+        Some(Ok(r)) => r,
+        Some(Err(e)) => {
+            super::extras::log_line(&format!("腾讯位置服务：{e}"));
+            (String::new(), String::new())
+        }
+        None => (String::new(), String::new()),
+    }
 }
 
 // ---------------------------------------------------------------- state
@@ -535,7 +627,7 @@ impl App {
         ctx.open_url(egui::OpenUrl::new_tab(link(p)));
     }
 
-    /// The card inside a message: name, address, a small map; click opens AMap.
+    /// The card inside a message: name, address, a small map; click opens Tencent Maps.
     pub(super) fn place_card(&mut self, ui: &mut egui::Ui, p: &Place) -> egui::Response {
         let w = 250.0;
         let frame = egui::Frame::none()
@@ -685,7 +777,7 @@ impl App {
                 self.incoming_live(from, &body);
                 None
             }
-            Event::MessageResult { id, code } if id.starts_with("live-") => {
+            Event::MessageResult { id, code, .. } if id.starts_with("live-") => {
                 if let Some(l) = self.loc.live.as_mut() {
                     l.tags.remove(&id);
                 }
@@ -994,6 +1086,8 @@ impl App {
                     tr("正在定位…")
                 } else if pick.here.is_none() && pick.place.lat == 0.0 {
                     tr("无法确定电脑的位置，可以拖动地图选一个位置")
+                } else if pick.place.name.is_empty() && !has_key() {
+                    tr("这个版本没有配置腾讯位置服务，只能显示经纬度")
                 } else if pick.place.name.is_empty() {
                     tr("地图上选定的位置")
                 } else {
@@ -1230,7 +1324,8 @@ mod tests {
             address: "广东省深圳市南山区".into(),
         };
         let t = text(&p);
-        assert!(t.starts_with("[位置] 深圳湾公园 A&B\n广东省深圳市南山区\nhttps://uri.amap.com/marker?position=113.943210,22.512345&name="));
+        assert!(t.starts_with("[位置] 深圳湾公园 A&B\n广东省深圳市南山区\nhttps://apis.map.qq.com/uri/v1/marker?marker=coord:22.512345,113.943210;title:"));
+        assert!(t.ends_with("&coord_type=1&referer=LineFacet"));
         let q = parse(&t).unwrap();
         assert_eq!(
             (q.name.as_str(), q.address.as_str()),
@@ -1242,6 +1337,31 @@ mod tests {
         // the phone's text parses too
         let a = parse("[位置] 我的位置\n22.51234, 113.94321\nhttps://uri.amap.com/marker?position=113.943210,22.512340&name=%E6%88%91&coordinate=wgs84&callnative=0").unwrap();
         assert_eq!(a.name, "我的位置");
+        // the phone's new (Tencent) text
+        let b = parse("[位置] \n广东省深圳市\nhttps://apis.map.qq.com/uri/v1/marker?marker=coord:22.512340,113.943210;title:%E6%88%91;addr:x&coord_type=1&referer=LineFacet").unwrap();
+        assert_eq!((b.name.as_str(), b.lat, b.lon), ("我", 22.51234, 113.94321));
+    }
+    #[test]
+    fn tencent_geocoder() {
+        let u = geocoder_url(39.9087, 116.3975, "ABC-KEY", "");
+        assert!(u.starts_with(
+            "https://apis.map.qq.com/ws/geocoder/v1?get_poi=1&key=ABC-KEY&location=39.910"
+        ));
+        assert!(!u.contains("sig="));
+        // signed: md5 over the raw sorted parameters plus the secret
+        let s = geocoder_url(39.9087, 116.3975, "ABC-KEY", "SECRET");
+        let sig = s.rsplit("sig=").next().unwrap();
+        assert_eq!(sig.len(), 32);
+        let v: serde_json::Value = serde_json::from_str(r#"{"status":0,"result":{"address":"北京市东城区东长安街","formatted_addresses":{"recommend":"天安门广场"},"pois":[{"title":"天安门","address":"北京市东城区长安街","_distance":40}]}}"#).unwrap();
+        assert_eq!(
+            from_tencent(&v).unwrap(),
+            ("天安门".to_string(), "北京市东城区长安街".to_string())
+        );
+        let far: serde_json::Value = serde_json::from_str(r#"{"status":0,"result":{"address":"北京市东城区东长安街","formatted_addresses":{"recommend":"天安门广场"},"pois":[{"title":"天安门","_distance":400}]}}"#).unwrap();
+        assert_eq!(from_tencent(&far).unwrap().0, "天安门广场");
+        let bad: serde_json::Value =
+            serde_json::from_str(r#"{"status":311,"message":"key格式错误"}"#).unwrap();
+        assert!(from_tencent(&bad).unwrap_err().contains("key格式错误"));
     }
     #[test]
     fn map_math() {
